@@ -1,0 +1,3 @@
+[submodule "third-party/tomlc99"]
+	path = third-party/tomlc99
+	url = https://github.com/cktan/tomlc99.git

@@ -1,0 +1,10 @@
+bin/*
+!bin/.gitkeep
+obj/*
+!obj/.gitkeep
+build/
+data.pak
+resources/audio/*.wav
+*.pdb
+*.ilk
+*.user
