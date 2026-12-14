@@ -128,9 +128,10 @@ Bugs and reliability:
    mouse position; `platform_is_focused` (170 checks).
 5. **Release builds open a console window** (`main()` entry point, console subsystem). Docs
    disagree on where the entry point goes (the repo doc says `WinMain` in `platform_win32.cpp`);
-   tied to the file logging decision. **To build:** no console in Release (the Windows
-   subsystem, still entering at `main`); Debug keeps it. Release logs go nowhere until file
-   logging is decided.
+   tied to the file logging decision. **Done:** Release `pizzabox.exe` links with
+   `/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup` (no console, still entering at `main`, so no
+   `WinMain`); Debug and the tools keep the console. Release logs go nowhere until file logging
+   is decided. Checked from the exe headers.
 
 Missing features:
 

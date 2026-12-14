@@ -11,6 +11,10 @@ rem Release: whole-program optimization, so calls between files can be inlined.
 if "%1"=="release" set FLAGS=%COMMON% /O2 /GL /DNDEBUG
 set LINK_FLAGS=
 if "%1"=="release" set LINK_FLAGS=/LTCG
+rem Release games open no console window; the game still starts at main(). Debug keeps the
+rem console for the log. The tools always keep it.
+set GAME_LINK_FLAGS=
+if "%1"=="release" set GAME_LINK_FLAGS=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
 set LIBS=user32.lib gdi32.lib ole32.lib d3d11.lib dxgi.lib xaudio2.lib
 
 rem Shaders are compiled here, never by the game; a shader error stops the build. The engine's
@@ -43,7 +47,7 @@ for /r src %%f in (*.cpp) do (
 cl %FLAGS% /c %ENGINE_SOURCES%
 if errorlevel 1 exit /b 1
 
-cl %FLAGS% src\main.cpp %ENGINE_OBJECTS% /Fe:bin\pizzabox.exe /link %LINK_FLAGS% %LIBS%
+cl %FLAGS% src\main.cpp %ENGINE_OBJECTS% /Fe:bin\pizzabox.exe /link %LINK_FLAGS% %GAME_LINK_FLAGS% %LIBS%
 if errorlevel 1 exit /b 1
 cl %FLAGS% tools\benchmark.cpp %ENGINE_OBJECTS% /Fe:bin\benchmark.exe /link %LINK_FLAGS% %LIBS%
 if errorlevel 1 exit /b 1
