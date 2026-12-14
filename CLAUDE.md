@@ -39,4 +39,9 @@ Follow the standards in the dev-standards repo: https://github.com/RoyalPizza/de
 - Renderer: read `docs/renderer.md` first. Decided: Direct3D 11 on Windows, no OpenGL ever,
   Vulkan for Linux later (on hold until there is a Linux machine); pixels are the only unit;
   shaders compile at build time only (no hot reload); HD features are opt-in and off by default.
+- Platform (window, keyboard, mouse, text, gamepads, actions, timing): read `docs/platform.md`
+  first. Decided: our own Win32 code for the window, keyboard and mouse; SDL3 for gamepads only
+  (prebuilt `lib/SDL3-static.lib`; rebuild with `tools\build_sdl.bat`, never from `build.bat`);
+  keys by physical position; actions in the engine (`src/input/`); a per-frame update plus a
+  fixed 60 Hz physics update.
 - Progress and measurements: `docs/pizzabox_tasks.md`. Open decisions are listed at its end.

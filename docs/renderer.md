@@ -49,6 +49,10 @@ renderer_end_frame(&renderer);        // draws what's left, scales the game imag
 - Call `renderer_resize` when the window size changes (0 x 0 means minimized: skip drawing).
 - `renderer_is_device_lost` turns true after a driver crash or update; nothing draws after that,
   the game should quit.
+- `renderer_set_exclusive_fullscreen` goes with the platform's EXCLUSIVE_FULLSCREEN window mode;
+  the swap chain takes the display at `begin_frame` while the window is in front (see
+  `docs/platform.md`). No tearing flag is used while in it.
+- The full loop, with input and the two game updates, is in `docs/platform.md`.
 
 ## Coordinates, game resolution, camera
 
@@ -244,7 +248,7 @@ Rules that keep it fast (each was a real bug or regression):
 
 ## Testing
 
-- `bin/engine_tests.exe`: 153 checks, run from the repo root after `build.bat`. Renderer tests
+- `bin/engine_tests.exe` (all engine checks, 239 with the platform's), run from the repo root after `build.bat`. Renderer tests
   draw into a hidden 64 x 64 window and read pixels back with `renderer_capture_frame`. Exits
   non-zero on failure. Expected error lines are announced by an `[info]` line first.
 - `bin/benchmark.exe [msaa <samples>] [gamma]`: every stress case, one line each.

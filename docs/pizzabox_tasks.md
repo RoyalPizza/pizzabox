@@ -94,7 +94,7 @@
 | text 20k chars | 198.8 ms | 0.33 ms |
 
 ## Goal 23: Platform Layer Audit
-**Status:** Every item decided (2026-12-14); building the ones marked **To build**.
+**Status:** Done (2026-12-14). How it all works: `docs/platform.md`. Items marked **Reconsider later** are listed under Open Decisions.
 
 Measured (Release, 2026-12-14): an empty message poll costs 0.005 us, and each queued message
 0.67 us (real mice merge their moves, so a queue that long doesn't happen). QPC ticks are 100 ns.
@@ -184,7 +184,7 @@ Missing features:
    real demo quits on a posted Escape and cycles window modes on posted F11 presses.
 10. **More keys and buttons**: numpad, Delete/Insert/Home/End/PgUp/PgDn, punctuation, left/right
     modifiers apart, mouse buttons 4 and 5, horizontal wheel, and keys by physical position
-    (WASD stays WASD on AZERTY). **Done:** 125 keys read by scan code (named after the US key in
+    (WASD stays WASD on AZERTY). **Done:** 117 keys read by scan code (named after the US key in
     that spot), `platform_get_key_name` in the player's layout ("Left Windows", "Num 8"; F13-F24
     named by the engine), left/right modifiers apart, mouse BACK and FORWARD. Handled: Pause and
     Num Lock sharing a scan code, Windows' fake Shift presses around numpad keys, both Shifts
@@ -350,12 +350,16 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 
 ## Open Decisions (for the user)
 
-- **Which design doc wins**: the Claude Doc outline or `docs/pizzabox_design_architecture.md` (see `CLAUDE.md`). Blocks gamepad input and action mapping, entities, physics, tilemap format and logging.
-- **Platform audit (Goal 23)**: which items to build. Gamepad (8) and action mapping (9) also
-  wait on the design doc decision; the entry point (5) on the file logging decision.
+- **Which design doc wins**: the Claude Doc outline or `docs/pizzabox_design_architecture.md` (see `CLAUDE.md`). Blocks entities, physics, tilemap format and logging. Gamepads and actions are settled (Goal 23: SDL3 for gamepads, actions in the engine, two updates); if the Claude Doc is kept, its "native only, no SDL" rule and XInput plan need updating to match.
+- **Platform, to reconsider later (Goal 23)**: which window modes to offer and the default (7);
+  SDL for gamepads against our own lean code or SDL for the whole platform layer (8); raw mouse
+  (12); a frame cap (13); a font with lowercase and non-ASCII letters (16).
+- **Platform, needs a person at the machine**: entering exclusive fullscreen (F11 twice in the
+  demo), real controllers (Xbox, PlayStation, Switch, the 8BitDo pads), and frame pacing with
+  vsync. The screen was locked during Goal 23, so none of these could be checked.
 - **BC7 encoder**: the renderer loads BC1/BC3/BC7, but nothing compresses art yet. Pick a build-time encoder library (e.g. bc7enc_rdo, or Microsoft's DirectXTex) or skip compression.
 - **Vulkan backend**: on hold until there is a Linux machine. The shader tool would also emit SPIR-V.
-- **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file.
+- **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file. More pressing now: Release builds have no console (Goal 23, item 5), so their logs go nowhere.
 - **Keep or revert** meshes, updatable textures, gamma correction and compressed textures: they were built though only shader textures, anti-aliasing and debug shapes were asked for. All opt-in or separate calls.
 - **Claude Doc decision log** still says "OpenGL on Linux"; update it to "Vulkan on Linux, on hold" if that doc is kept.
 
