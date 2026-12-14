@@ -93,6 +93,14 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 10: Sprite Flip/Rotation And Blend Modes
+**Status:** Done.
+
+- `renderer_draw_sprite`: flip x/y, rotation around a pivot, tint, texture region (empty = whole texture). Batches with everything else. 100k rotated+flipped sprites: 1.75 ms a frame; unrotated sprites skip the trig.
+- `renderer_set_blend_mode`: ALPHA, ADDITIVE, MULTIPLY. The engine wraps every pixel shader (custom ones too) with a footer so MULTIPLY respects alpha.
+- Demo: spinning red block, flipping green block, multiplied shadows, additive glow.
+- Tests read back flips, a quarter turn, a pivoted half turn and each blend mode's exact color (75 checks).
+
 ## Goal 9: Camera And Fixed Game Resolution
 **Status:** Done.
 

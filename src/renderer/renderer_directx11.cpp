@@ -91,6 +91,8 @@ constexpr const char* SHADER_HEADER =
     "    float2 view_offset;\n"
     "    float2 pixels_to_device;\n"
     "    float2 screen_size;\n"
+    "    float multiply_blend;\n"
+    "    float3 view_unused;\n"
     "};\n"
     "\n"
     "cbuffer ShaderParameters : register(b1)\n"
@@ -148,6 +150,25 @@ constexpr const char* SHADER_HEADER =
     "    }\n"
     "}\n";
 
+// Put after every pixel shader. The real entry point calls the shader's ps_main, then adjusts the
+// color for MULTIPLY blending: the GPU's multiply ignores alpha, so see-through pixels are turned
+// into white (multiplying by white changes nothing).
+constexpr const char* SHADER_FOOTER =
+    "\n"
+    "#line 1 \"pizzabox shader footer\"\n"
+    "float4 pizzabox_pixel(PsIn input) : SV_TARGET\n"
+    "{\n"
+    "    float4 color = ps_main(input);\n"
+    "    if (multiply_blend != 0.0f)\n"
+    "    {\n"
+    "        color.rgb = lerp(float3(1.0f, 1.0f, 1.0f), color.rgb, color.a);\n"
+    "        color.a = 1.0f;\n"
+    "    }\n"
+    "    return color;\n"
+    "}\n";
+
+constexpr const char* PIXEL_ENTRY_POINT = "pizzabox_pixel";
+
 constexpr const char* DEFAULT_PIXEL_SOURCE =
     "float4 ps_main(PsIn input) : SV_TARGET\n"
     "{\n"
@@ -176,6 +197,10 @@ struct Directx11View
     float pixels_to_device_y;
     float target_width;
     float target_height;
+
+    // 1 while the batch uses MULTIPLY blending, read by the shader footer.
+    float multiply_blend;
+    float unused[3];
 };
 
 // A shader slot; the generation works like a texture's.
@@ -194,6 +219,29 @@ struct Directx11Texture
     int32_t width;
     int32_t height;
     uint32_t generation;
+};
+
+struct Directx11BlendFactors
+{
+    D3D11_BLEND source;
+    D3D11_BLEND destination;
+    D3D11_BLEND source_alpha;
+    D3D11_BLEND destination_alpha;
+};
+
+constexpr uint32_t BLEND_MODE_COUNT = (uint32_t)RendererBlendMode::MULTIPLY + 1;
+
+// Indexed by RendererBlendMode. Color: result = source * source factor + behind * destination
+// factor. The alpha channel only matters for render targets that are drawn again later.
+constexpr Directx11BlendFactors BLEND_FACTORS[BLEND_MODE_COUNT] = {
+    // ALPHA: color over what's behind, by alpha.
+    { D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA,
+      D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA },
+    // ADDITIVE: what's behind plus color times alpha; alpha is left as it was.
+    { D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_ONE },
+    // MULTIPLY: what's behind times color. The shader footer has already blended color toward
+    // white by alpha, so see-through pixels change nothing.
+    { D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ZERO, D3D11_BLEND_ONE },
 };
 
 struct Directx11GpuTimer
@@ -219,7 +267,7 @@ struct Directx11State
     ID3D11VertexShader* vertex_shader;
     ID3D11InputLayout* input_layout;
     ID3D11SamplerState* sampler;
-    ID3D11BlendState* blend_state;
+    ID3D11BlendState* blend_states[BLEND_MODE_COUNT];
     ID3D11RasterizerState* rasterizer_state;
     ID3D11Buffer* vertex_buffer;
     ID3D11Buffer* index_buffer;
@@ -272,6 +320,7 @@ struct Directx11State
     Directx11View batch_view;
     Directx11View uploaded_view;
     bool view_uploaded;
+    RendererBlendMode batch_blend_mode;
     uint32_t vertex_ring_quad_offset;
 
     RendererFrameStats frame_stats;
@@ -513,12 +562,27 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     directx11->batch_shader = {};
     directx11->batch_parameters = {};
     directx11->batch_view = directx11_screen_view(directx11->game_width, directx11->game_height);
+    directx11->batch_blend_mode = RendererBlendMode::ALPHA;
     directx11->batch_map_failed = false;
 
     ID3D11RenderTargetView* target = directx11->has_game_target ? directx11->game_target
                                                                 : directx11->render_target;
     directx11_bind_pipeline(directx11, target, directx11->game_width, directx11->game_height);
     directx11->context->ClearRenderTargetView(target, clear_rgba);
+}
+
+void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (mode == directx11->batch_blend_mode)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_blend_mode = mode;
+    directx11->batch_view.multiply_blend = mode == RendererBlendMode::MULTIPLY ? 1.0f : 0.0f;
 }
 
 void renderer_set_camera(RendererState* renderer, const RendererCamera& camera)
@@ -768,6 +832,90 @@ void renderer_set_shader_parameters(RendererState* renderer,
 
     directx11_flush(directx11);
     directx11->batch_parameters = parameters;
+}
+
+void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    const Directx11Texture* entry = directx11_find_texture(directx11, sprite.texture);
+    if (!entry)
+    {
+        return;
+    }
+
+    RendererRect source = sprite.source;
+    if (source.width == 0.0f || source.height == 0.0f)
+    {
+        source = RendererRect{ 0.0f, 0.0f, (float)entry->width, (float)entry->height };
+    }
+
+    // Flipping swaps the texture coordinates; the corners stay where they are.
+    float inverse_width = 1.0f / (float)entry->width;
+    float inverse_height = 1.0f / (float)entry->height;
+    float u_left = source.x * inverse_width;
+    float u_right = (source.x + source.width) * inverse_width;
+    float v_top = source.y * inverse_height;
+    float v_bottom = (source.y + source.height) * inverse_height;
+
+    if (sprite.flip_x)
+    {
+        float swap = u_left;
+        u_left = u_right;
+        u_right = swap;
+    }
+
+    if (sprite.flip_y)
+    {
+        float swap = v_top;
+        v_top = v_bottom;
+        v_bottom = swap;
+    }
+
+    // Corners relative to the pivot, rotated, then moved to where the pivot is.
+    RendererRect rect = sprite.rect;
+    float pivot_x = rect.x + rect.width * sprite.pivot.x;
+    float pivot_y = rect.y + rect.height * sprite.pivot.y;
+    float left = rect.x - pivot_x;
+    float right = rect.x + rect.width - pivot_x;
+    float top = rect.y - pivot_y;
+    float bottom = rect.y + rect.height - pivot_y;
+
+    RendererPoint corners[VERTICES_PER_QUAD] = {
+        { left, top },
+        { right, top },
+        { right, bottom },
+        { left, bottom },
+    };
+
+    // With y pointing down, this turns clockwise on screen for a positive angle.
+    float cosine = 1.0f;
+    float sine = 0.0f;
+    if (sprite.rotation != 0.0f)
+    {
+        cosine = cosf(sprite.rotation);
+        sine = sinf(sprite.rotation);
+    }
+
+    for (RendererPoint& corner : corners)
+    {
+        float x = corner.x * cosine - corner.y * sine;
+        float y = corner.x * sine + corner.y * cosine;
+        corner.x = pivot_x + x;
+        corner.y = pivot_y + y;
+    }
+
+    uint32_t slot = 0;
+    Directx11Vertex* vertices = directx11_reserve_quad(directx11, sprite.texture.value, &slot);
+    if (!vertices)
+    {
+        return;
+    }
+
+    uint32_t packed = directx11_pack_color(sprite.color);
+    vertices[0] = { corners[0].x, corners[0].y, u_left, v_top, packed, slot };
+    vertices[1] = { corners[1].x, corners[1].y, u_right, v_top, packed, slot };
+    vertices[2] = { corners[2].x, corners[2].y, u_right, v_bottom, packed, slot };
+    vertices[3] = { corners[3].x, corners[3].y, u_left, v_bottom, packed, slot };
 }
 
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture)
@@ -1261,11 +1409,13 @@ static bool directx11_create_pixel_shader(Directx11State* directx11,
         return false;
     }
 
-    uint64_t total = header_length + (uint64_t)directive_length + source_length;
+    uint64_t footer_length = strlen(SHADER_FOOTER);
+    uint64_t wrapping = header_length + (uint64_t)directive_length + footer_length;
+    uint64_t total = wrapping + source_length;
     if (total > SHADER_SOURCE_MAX)
     {
         log_error("Shader '%s' is too long (%llu bytes, the most is %llu)", name,
-                  source_length, SHADER_SOURCE_MAX - header_length - (uint64_t)directive_length);
+                  source_length, SHADER_SOURCE_MAX - wrapping);
         return false;
     }
 
@@ -1275,9 +1425,12 @@ static bool directx11_create_pixel_shader(Directx11State* directx11,
     memcpy(cursor, line_directive, (size_t)directive_length);
     cursor += directive_length;
     memcpy(cursor, source, (size_t)source_length);
+    cursor += source_length;
+    memcpy(cursor, SHADER_FOOTER, (size_t)footer_length);
 
     ID3DBlob* blob = nullptr;
-    if (!directx11_compile_shader(shader_build_buffer, total, name, "ps_main", "ps_5_0", &blob))
+    if (!directx11_compile_shader(shader_build_buffer, total, name, PIXEL_ENTRY_POINT, "ps_5_0",
+                                  &blob))
     {
         return false;
     }
@@ -1372,22 +1525,27 @@ static bool directx11_create_states(Directx11State* directx11)
         return false;
     }
 
-    // Straight alpha blending: source color weighted by its alpha over the destination.
-    D3D11_BLEND_DESC blend_description = {};
-    D3D11_RENDER_TARGET_BLEND_DESC& target = blend_description.RenderTarget[0];
-    target.BlendEnable = TRUE;
-    target.SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    target.BlendOp = D3D11_BLEND_OP_ADD;
-    target.SrcBlendAlpha = D3D11_BLEND_ONE;
-    target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-
-    result = directx11->device->CreateBlendState(&blend_description, &directx11->blend_state);
-    if (!directx11_check_result(directx11, result, "CreateBlendState"))
+    for (uint32_t mode = 0; mode < BLEND_MODE_COUNT; ++mode)
     {
-        return false;
+        const Directx11BlendFactors& factors = BLEND_FACTORS[mode];
+
+        D3D11_BLEND_DESC blend_description = {};
+        D3D11_RENDER_TARGET_BLEND_DESC& target = blend_description.RenderTarget[0];
+        target.BlendEnable = TRUE;
+        target.SrcBlend = factors.source;
+        target.DestBlend = factors.destination;
+        target.BlendOp = D3D11_BLEND_OP_ADD;
+        target.SrcBlendAlpha = factors.source_alpha;
+        target.DestBlendAlpha = factors.destination_alpha;
+        target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+
+        result = directx11->device->CreateBlendState(&blend_description,
+                                                     &directx11->blend_states[mode]);
+        if (!directx11_check_result(directx11, result, "CreateBlendState"))
+        {
+            return false;
+        }
     }
 
     // 2D shapes come in either winding, so nothing is culled.
@@ -1537,13 +1695,17 @@ static Directx11View directx11_screen_view(int32_t target_width, int32_t target_
 // Switches the view for quads recorded from now on, flushing if it changes.
 static void directx11_set_view(Directx11State* directx11, const Directx11View& view)
 {
-    if (memcmp(&view, &directx11->batch_view, sizeof(view)) == 0)
+    // The blend flag belongs to the blend mode, not the view; keep it.
+    Directx11View next = view;
+    next.multiply_blend = directx11->batch_view.multiply_blend;
+
+    if (memcmp(&next, &directx11->batch_view, sizeof(next)) == 0)
     {
         return;
     }
 
     directx11_flush(directx11);
-    directx11->batch_view = view;
+    directx11->batch_view = next;
 }
 
 // Copies data into a dynamic constant buffer unless it already holds it. uploaded keeps what the
@@ -1615,6 +1777,7 @@ static void directx11_draw_game_to_window(Directx11State* directx11)
     directx11->batch_shader = {};
     directx11->batch_parameters = {};
     directx11->batch_view = directx11_screen_view(directx11->width, directx11->height);
+    directx11->batch_blend_mode = RendererBlendMode::ALPHA;
 
     RendererState renderer = { directx11 };
     RendererRect target = { x, y, (float)directx11->game_width * scale,
@@ -1777,7 +1940,6 @@ static void directx11_bind_pipeline(Directx11State* directx11,
     context->PSSetSamplers(0, 1, &directx11->sampler);
     context->RSSetState(directx11->rasterizer_state);
     context->RSSetViewports(1, &viewport);
-    context->OMSetBlendState(directx11->blend_state, nullptr, ALL_SAMPLES);
     // The game texture is drawn from and drawn into in turn; unbind it as an input first.
     ID3D11ShaderResourceView* no_views[BATCH_TEXTURE_SLOTS] = {};
     context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, no_views);
@@ -1938,6 +2100,8 @@ static void directx11_flush(Directx11State* directx11)
 
     uint32_t first_vertex = directx11->vertex_ring_quad_offset * VERTICES_PER_QUAD;
     directx11->context->PSSetShader(shader->shader, nullptr, 0);
+    uint32_t blend_mode = (uint32_t)directx11->batch_blend_mode;
+    directx11->context->OMSetBlendState(directx11->blend_states[blend_mode], nullptr, ALL_SAMPLES);
     directx11->context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, views);
     directx11->context->DrawIndexed(quad_count * INDICES_PER_QUAD, 0, (INT)first_vertex);
 
@@ -2026,7 +2190,10 @@ static void directx11_release_all(Directx11State* directx11)
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);
     directx11_release((IUnknown**)&directx11->rasterizer_state);
-    directx11_release((IUnknown**)&directx11->blend_state);
+    for (ID3D11BlendState*& blend_state : directx11->blend_states)
+    {
+        directx11_release((IUnknown**)&blend_state);
+    }
     directx11_release((IUnknown**)&directx11->sampler);
     directx11_release((IUnknown**)&directx11->input_layout);
     for (uint32_t index = directx11->shader_count; index > 0; --index)

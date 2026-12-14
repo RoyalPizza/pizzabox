@@ -43,6 +43,21 @@ constexpr int32_t FIXED_GAME_HEIGHT = 24;
 constexpr float FIXED_GAME_SCALE = 2.0f;
 constexpr float FIXED_GAME_BAR = 8.0f;
 
+// Sprite tests use a 2x1 texture, red on the left and green on the right, and its 1x2 twin,
+// red on top and green below.
+constexpr uint32_t RED_PIXEL = 0xff0000ff;
+constexpr uint32_t GREEN_PIXEL = 0xff00ff00;
+constexpr uint32_t RED_GREEN_PIXELS[] = { RED_PIXEL, GREEN_PIXEL };
+constexpr float QUARTER_TURN = 1.57079632679f;
+constexpr float HALF_TURN = 3.14159265359f;
+
+// Blend tests draw over a mid-grey background. A channel may be off by this much from rounding.
+constexpr float BLEND_GREY = 0.5f;
+constexpr int32_t BLEND_TOLERANCE = 2;
+constexpr float CHANNEL_SCALE = 255.0f;
+constexpr float ROUND_UP = 0.5f;
+constexpr uint32_t RGB_CHANNELS = 3;
+
 // Every shader the game ships must compile.
 constexpr const char* SHIPPED_SHADERS[] = {
     "resources/shaders/shimmer.hlsl",
@@ -104,6 +119,10 @@ static void test_shader_lifetime(TestRun* run, RendererState* renderer);
 static void test_shipped_shaders(TestRun* run, RendererState* renderer);
 static bool test_capture(RendererState* renderer, uint8_t* pixels, uint64_t capacity);
 static void test_camera_drawing(TestRun* run, RendererState* renderer);
+static void test_sprites(TestRun* run, RendererState* renderer);
+static bool test_pixel_near(const uint8_t* pixels, int32_t x, int32_t y,
+                            float red, float green, float blue);
+static void test_blend_modes(TestRun* run, RendererState* renderer);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
                                        RendererState* renderer,
@@ -144,6 +163,8 @@ int main()
     test_shader_lifetime(&run, &renderer);
     test_shipped_shaders(&run, &renderer);
     test_camera_drawing(&run, &renderer);
+    test_sprites(&run, &renderer);
+    test_blend_modes(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_font_measure(&run);
@@ -658,4 +679,179 @@ static void test_fixed_game_resolution(TestRun* run,
     test_check(run, inside.x == 10.0f / FIXED_GAME_SCALE &&
                         inside.y == (30.0f - FIXED_GAME_BAR) / FIXED_GAME_SCALE,
                "window positions convert to game pixels");
+}
+
+static void test_sprites(TestRun* run, RendererState* renderer)
+{
+    RendererTextureDescription across_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureDescription down_description = { 1, 2, RED_GREEN_PIXELS };
+    RendererTextureHandle across = renderer_create_texture(renderer, across_description);
+    RendererTextureHandle down = renderer_create_texture(renderer, down_description);
+
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+
+    // Top row: the plain texture (2 squares wide), then the same flipped left-right.
+    // Second row: the 1x2 texture flipped upside down (green on top).
+    RendererSprite plain = {};
+    plain.texture = across;
+    plain.rect = RendererRect{ 0, 0, 2 * SQUARE_SIZE, SQUARE_SIZE };
+
+    RendererSprite flipped = plain;
+    flipped.rect.x = 2 * SQUARE_SIZE;
+    flipped.flip_x = true;
+
+    RendererSprite upside_down = {};
+    upside_down.texture = down;
+    upside_down.rect = RendererRect{ 0, SQUARE_SIZE, SQUARE_SIZE, 2 * SQUARE_SIZE };
+    upside_down.flip_y = true;
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_sprite(renderer, plain);
+    renderer_draw_sprite(renderer, flipped);
+    renderer_draw_sprite(renderer, upside_down);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, green),
+               "a sprite with no source draws the whole texture");
+    test_check(run, captured && test_square_is(pixels.data(), 2, 0, green) &&
+                        test_square_is(pixels.data(), 3, 0, red),
+               "flip_x mirrors left-right");
+    test_check(run, captured && test_square_is(pixels.data(), 0, 1, green) &&
+                        test_square_is(pixels.data(), 0, 2, red),
+               "flip_y mirrors upside down");
+
+    // A quarter turn clockwise around its center (game pixel 32, 32): the 2x1 sprite stands up
+    // with its left (red) end on top.
+    RendererSprite turned = {};
+    turned.texture = across;
+    turned.rect = RendererRect{ SQUARE_SIZE, 1.5f * SQUARE_SIZE, 2 * SQUARE_SIZE, SQUARE_SIZE };
+    turned.rotation = QUARTER_TURN;
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_sprite(renderer, turned);
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    int32_t center = WINDOW_SIZE / 2;
+    int32_t quarter = (int32_t)SQUARE_SIZE / 2;
+    test_check(run, captured && test_pixel_is(pixels.data(), center, center - quarter, red),
+               "a quarter turn clockwise puts the left end on top");
+    test_check(run, captured && test_pixel_is(pixels.data(), center, center + quarter, green),
+               "a quarter turn clockwise puts the right end at the bottom");
+    test_check(run, captured && test_pixel_is(pixels.data(), center - (int32_t)SQUARE_SIZE + 2,
+                                              center, black),
+               "the turned sprite no longer covers its old width");
+
+    // A half turn around the top-left corner swings the square up and to the left of it.
+    RendererSprite swung = {};
+    swung.texture = across;
+    swung.rect = RendererRect{ 2 * SQUARE_SIZE, 2 * SQUARE_SIZE, SQUARE_SIZE, SQUARE_SIZE };
+    swung.rotation = HALF_TURN;
+    swung.pivot = RendererPoint{ 0.0f, 0.0f };
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_sprite(renderer, swung);
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && !test_square_is(pixels.data(), 1, 1, black) &&
+                        test_square_is(pixels.data(), 2, 2, black),
+               "the pivot is the center of rotation");
+
+    // Sprites batch with everything else.
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.draw_calls == 1, "flipped and rotated sprites batch normally");
+
+    renderer_destroy_texture(renderer, down);
+    renderer_destroy_texture(renderer, across);
+}
+
+static bool test_pixel_near(const uint8_t* pixels, int32_t x, int32_t y,
+                            float red, float green, float blue)
+{
+    const uint8_t* pixel = pixels + (y * WINDOW_SIZE + x) * RGBA_BYTES_PER_PIXEL;
+    float expected[] = { red, green, blue };
+    for (uint32_t channel = 0; channel < RGB_CHANNELS; ++channel)
+    {
+        int32_t wanted = (int32_t)(expected[channel] * CHANNEL_SCALE + ROUND_UP);
+        int32_t difference = (int32_t)pixel[channel] - wanted;
+        if (difference > BLEND_TOLERANCE || difference < -BLEND_TOLERANCE)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Each square is drawn over mid grey with one blend mode; the expected results are worked out
+// from the blend formulas.
+static void test_blend_modes(TestRun* run, RendererState* renderer)
+{
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererColor grey = { BLEND_GREY, BLEND_GREY, BLEND_GREY };
+
+    renderer_begin_frame(renderer, grey);
+
+    // ALPHA, half see-through red: halfway between grey and red.
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0, 0.5f });
+
+    // ADDITIVE red at full and half alpha: grey plus red, grey plus half red.
+    renderer_set_blend_mode(renderer, RendererBlendMode::ADDITIVE);
+    renderer_draw_rect(renderer, test_square(1, 0), RendererColor{ 0.5f, 0, 0, 1 });
+    renderer_draw_rect(renderer, test_square(2, 0), RendererColor{ 1, 0, 0, 0.25f });
+
+    // MULTIPLY: by (0.5, 1, 1); by black at alpha 0 (no change); by black at half alpha.
+    renderer_set_blend_mode(renderer, RendererBlendMode::MULTIPLY);
+    renderer_draw_rect(renderer, test_square(0, 1), RendererColor{ 0.5f, 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(1, 1), RendererColor{ 0, 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(2, 1), RendererColor{ 0, 0, 0, 0.5f });
+
+    // A custom shader under MULTIPLY still gets the see-through fix.
+    RendererShaderHandle swizzle = test_create_shader(renderer, "swizzle", SWIZZLE_SHADER);
+    renderer_set_shader(renderer, swizzle);
+    renderer_draw_rect(renderer, test_square(3, 1), RendererColor{ 0, 0, 0, 0 });
+    renderer_set_shader(renderer, RendererShaderHandle{});
+
+    // Back to ALPHA: opaque blue replaces the grey.
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
+    renderer_draw_rect(renderer, test_square(0, 2), RendererColor{ 0, 0, 1 });
+
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+
+    int32_t c = SQUARE_CENTER;
+    int32_t s = (int32_t)SQUARE_SIZE;
+    test_check(run, captured && test_pixel_near(pixels.data(), c, c, 0.75f, 0.25f, 0.25f),
+               "ALPHA blends halfway at half alpha");
+    test_check(run, captured && test_pixel_near(pixels.data(), s + c, c, 1.0f, 0.5f, 0.5f),
+               "ADDITIVE adds the color");
+    test_check(run, captured && test_pixel_near(pixels.data(), 2 * s + c, c, 0.75f, 0.5f, 0.5f),
+               "ADDITIVE scales the color by alpha");
+    test_check(run, captured && test_pixel_near(pixels.data(), c, s + c, 0.25f, 0.5f, 0.5f),
+               "MULTIPLY multiplies by the color");
+    test_check(run, captured && test_pixel_near(pixels.data(), s + c, s + c, 0.5f, 0.5f, 0.5f),
+               "MULTIPLY with alpha 0 changes nothing");
+    test_check(run, captured && test_pixel_near(pixels.data(), 2 * s + c, s + c,
+                                                0.25f, 0.25f, 0.25f),
+               "MULTIPLY scales the darkening by alpha");
+    test_check(run, captured && test_pixel_near(pixels.data(), 3 * s + c, s + c,
+                                                0.5f, 0.5f, 0.5f),
+               "custom shaders get the MULTIPLY see-through fix");
+    test_check(run, captured && test_pixel_near(pixels.data(), c, 2 * s + c, 0.0f, 0.0f, 1.0f),
+               "setting ALPHA again draws normally");
+
+    // ALPHA, ADDITIVE, MULTIPLY, MULTIPLY with the custom shader, back to default shader, ALPHA.
+    test_check(run, stats.draw_calls == 5,
+               "a blend mode change starts a new draw, the same mode doesn't");
+
+    // A new frame starts with ALPHA.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0, 0.5f });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_pixel_near(pixels.data(), c, c, 0.5f, 0.0f, 0.0f),
+               "a frame starts with ALPHA blending");
+
+    renderer_destroy_shader(renderer, swizzle);
 }

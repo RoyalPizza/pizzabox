@@ -31,6 +31,7 @@ constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr uint8_t CHANNEL_MAX = 255;
 constexpr uint8_t CHANNEL_DARK = 96;
 constexpr int32_t CHECKER_CELL = 4;
+constexpr float ROTATION_STEP = 0.01f;
 constexpr float SPRITE_SIZE = 16.0f;
 constexpr float TEXT_SCALE = 2.0f;
 constexpr uint32_t TEXT_LINE_HEIGHT = 16;
@@ -52,6 +53,7 @@ enum class BenchmarkScene
     SPRITES_ONE_TEXTURE,
     SPRITES_MIXED_TEXTURES,
     SPRITES_SHADER_SWITCHES,
+    SPRITES_ROTATED,
     TEXT,
 };
 
@@ -78,6 +80,8 @@ constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "sprites 10k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 10000 },
     { "sprites 100k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 100000 },
     { "sprites 10k, 3 textures mixed", BenchmarkScene::SPRITES_MIXED_TEXTURES, 10000 },
+    { "sprites 10k, rotated+flipped", BenchmarkScene::SPRITES_ROTATED, 10000 },
+    { "sprites 100k, rotated+flipped", BenchmarkScene::SPRITES_ROTATED, 100000 },
     { "sprites 10k, shader every 100", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 100 },
     { "sprites 10k, shader every 10", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 10 },
     { "text 2k chars", BenchmarkScene::TEXT, 2000 },
@@ -280,6 +284,18 @@ static void benchmark_draw_scene(RendererState* renderer,
 
                 RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
                 renderer_draw_texture(renderer, assets.textures[0], rect);
+            }
+            break;
+
+        case BenchmarkScene::SPRITES_ROTATED:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                RendererSprite sprite = {};
+                sprite.texture = assets.textures[0];
+                sprite.rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                sprite.rotation = (float)(index + frame) * ROTATION_STEP;
+                sprite.flip_x = (index % 2) == 1;
+                renderer_draw_sprite(renderer, sprite);
             }
             break;
 

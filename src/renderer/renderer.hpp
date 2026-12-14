@@ -84,6 +84,44 @@ struct RendererPoint
     float y;
 };
 
+// How a quad's color combines with what is already drawn.
+enum class RendererBlendMode
+{
+    // Normal see-through drawing: color over what's behind, by alpha.
+    ALPHA,
+
+    // Adds color (times alpha) to what's behind: glows, fire, light, particles.
+    ADDITIVE,
+
+    // Multiplies what's behind by the color, scaled by alpha: shadows, tints, darkening.
+    MULTIPLY,
+};
+
+// Part of a texture drawn into a rectangle, optionally flipped and rotated.
+struct RendererSprite
+{
+    RendererTextureHandle texture;
+
+    // Where the sprite goes, before rotation.
+    RendererRect rect;
+
+    // The part of the texture, in texture pixels. A width or height of 0 means the whole texture.
+    RendererRect source;
+
+    // Multiplied with the texture: white leaves it as it is.
+    RendererColor color = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+    // Mirror the texture left-right or upside down inside rect.
+    bool flip_x = false;
+    bool flip_y = false;
+
+    // Radians, clockwise on screen (y points down), around pivot.
+    float rotation = 0.0f;
+
+    // The rotation center as a fraction of rect: (0, 0) is its top-left, (1, 1) its bottom-right.
+    RendererPoint pivot = { 0.5f, 0.5f };
+};
+
 // x and y are the world pixel shown at the center of the view. zoom 2 shows each world pixel as
 // 2x2 game pixels; whole numbers keep pixel art even.
 struct RendererCamera
@@ -125,6 +163,9 @@ void renderer_wait_for_frame(RendererState* renderer);
 
 // Starts a frame and clears the screen to clear_color.
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
+
+// Draws after this blend with mode. Every frame starts with ALPHA.
+void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode);
 
 // Draws after this are in world pixels seen through camera. Every frame starts in screen space.
 void renderer_set_camera(RendererState* renderer, const RendererCamera& camera);
@@ -172,6 +213,9 @@ void renderer_set_shader(RendererState* renderer, RendererShaderHandle shader);
 // Sets the parameters for draws after this. Every frame starts with all zeros.
 void renderer_set_shader_parameters(RendererState* renderer,
                                     const RendererShaderParameters& parameters);
+
+// Draws a sprite: flipped, rotated and tinted as it says. Ignores invalid texture handles.
+void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite);
 
 // Releases a texture. Ignores invalid handles.
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture);

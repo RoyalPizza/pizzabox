@@ -40,6 +40,19 @@ constexpr RendererColor CLEAR_COLOR = { 0.05f, 0.06f, 0.08f };
 constexpr const char* DEMO_SHADER_PATH = "resources/shaders/shimmer.hlsl";
 constexpr uint32_t DEMO_SHADED_TEXTURE = 2;
 
+// The red block spins, the green block flips every second, every block casts a multiplied shadow
+// and an additive glow pulses over the triangle.
+constexpr uint32_t DEMO_SPINNING_TEXTURE = 0;
+constexpr uint32_t DEMO_FLIPPING_TEXTURE = 1;
+constexpr float DEMO_SPIN_SPEED = 0.5f;
+constexpr float DEMO_FLIP_SECONDS = 1.0f;
+constexpr float DEMO_SHADOW_OFFSET = 6.0f;
+constexpr RendererColor DEMO_SHADOW_COLOR = { 0.35f, 0.35f, 0.45f, 1.0f };
+constexpr RendererRect DEMO_GLOW_RECT = { 250.0f, 130.0f, 140.0f, 100.0f };
+constexpr RendererColor DEMO_GLOW_COLOR = { 1.0f, 0.6f, 0.2f };
+constexpr float DEMO_GLOW_SPEED = 2.0f;
+constexpr float DEMO_GLOW_MAX_ALPHA = 0.35f;
+
 constexpr const char* MUSIC_PATH = "resources/audio/music_loop.wav";
 constexpr uint32_t SOUND_EFFECT_COUNT = 2;
 constexpr const char* SOUND_EFFECT_PATHS[SOUND_EFFECT_COUNT] = {
@@ -486,8 +499,32 @@ static void demo_draw(RendererState* renderer,
 
     renderer_draw_triangle(renderer, points, DEMO_TRIANGLE_COLORS);
 
+    renderer_set_blend_mode(renderer, RendererBlendMode::MULTIPLY);
+    for (const DemoTexture& block : DEMO_TEXTURES)
+    {
+        RendererRect shadow = block.rect;
+        shadow.x += DEMO_SHADOW_OFFSET;
+        shadow.y += DEMO_SHADOW_OFFSET;
+        renderer_draw_rect(renderer, shadow, DEMO_SHADOW_COLOR);
+    }
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
+
     for (uint32_t index = 0; index < DEMO_TEXTURE_COUNT; ++index)
     {
+        RendererSprite sprite = {};
+        sprite.texture = textures[index];
+        sprite.rect = DEMO_TEXTURES[index].rect;
+
+        if (index == DEMO_SPINNING_TEXTURE)
+        {
+            sprite.rotation = game.elapsed_seconds * DEMO_SPIN_SPEED;
+        }
+
+        if (index == DEMO_FLIPPING_TEXTURE)
+        {
+            sprite.flip_x = ((int32_t)(game.elapsed_seconds / DEMO_FLIP_SECONDS) % 2) == 1;
+        }
+
         if (index == DEMO_SHADED_TEXTURE)
         {
             RendererShaderParameters parameters = {};
@@ -496,9 +533,16 @@ static void demo_draw(RendererState* renderer,
             renderer_set_shader_parameters(renderer, parameters);
         }
 
-        renderer_draw_texture(renderer, textures[index], DEMO_TEXTURES[index].rect);
+        renderer_draw_sprite(renderer, sprite);
         renderer_set_shader(renderer, RendererShaderHandle{});
     }
+
+    RendererColor glow = DEMO_GLOW_COLOR;
+    float pulse = 0.5f + 0.5f * sinf(game.elapsed_seconds * DEMO_GLOW_SPEED);
+    glow.alpha = DEMO_GLOW_MAX_ALPHA * pulse;
+    renderer_set_blend_mode(renderer, RendererBlendMode::ADDITIVE);
+    renderer_draw_rect(renderer, DEMO_GLOW_RECT, glow);
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
 
     for (const DemoText& text : DEMO_TEXTS)
     {
