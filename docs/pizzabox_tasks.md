@@ -168,7 +168,10 @@ Missing features:
    controller family (XBOX, PLAYSTATION, NINTENDO, OTHER) for prompts, rumble, hot-plug; idle
    while unfocused. Cost: the exe grew from 0.24 to 2.0 MB, `platform_init` takes ~17 ms, a
    poll 0.7 us. Tests drive SDL's virtual gamepad: plug in and out, buttons, deadzone, trigger,
-   rumble, focus (223 checks). Not tested with real controllers yet. **Reconsider later**: our own lean gamepad code, or SDL for the
+   rumble, focus (223 checks). Not tested with real controllers yet. Known (found 2026-12-14):
+   SDL 3.4.22 leaks one handle each time its joystick part is started and stopped (plain
+   `SDL_Init(SDL_INIT_JOYSTICK)` / `SDL_Quit` does it, with or without a window). Harmless for a
+   game, which starts it once; could be reported upstream. **Reconsider later**: our own lean gamepad code, or SDL for the
    whole platform layer (e.g. when Linux starts).
 9. **Action mapping and pressed/released.** Docs disagree: the Claude Doc puts it in the engine
    with TOML bindings and game code only asks about actions; this file said the game layer.

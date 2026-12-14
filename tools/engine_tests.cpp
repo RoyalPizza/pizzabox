@@ -16,7 +16,9 @@
 #include <SDL3/SDL.h>
 
 #include <windows.h>
+#include <dxgi1_6.h>
 #include <imm.h>
+#include <psapi.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -126,6 +128,35 @@ constexpr int32_t TEST_CHAOS_MAX_WINDOW = 200;
 constexpr UINT TEST_PRINT_FULL_CONTENT = 0x2;
 constexpr uint32_t TEST_WINDOW_FRAMES = 4;
 constexpr uint32_t TEST_MIN_RED_PERCENT = 25;
+
+// Leak checks: the renderer and the platform are started and stopped many times; afterwards the
+// process must hold about what it held before. Driver and allocator memory moves by up to ~20 MB
+// on its own (measured over 300 restarts: it rises and falls but doesn't climb), so each renderer
+// round leaves 16 big textures and targets (~16 MB) for shutdown to free: a leak of them would
+// show as hundreds of MB.
+constexpr uint32_t TEST_LEAK_WARMUP = 3;
+constexpr uint32_t TEST_LEAK_RENDERER_ROUNDS = 30;
+constexpr uint32_t TEST_LEAK_PLATFORM_ROUNDS = 20;
+constexpr uint32_t TEST_LEAK_TEXTURES = 16;
+constexpr int32_t TEST_LEAK_TEXTURE_SIZE = 512;
+constexpr uint64_t TEST_LEAK_MAX_PRIVATE_BYTES = 64ull << 20;
+constexpr uint64_t TEST_LEAK_MAX_GPU_BYTES = 64ull << 20;
+constexpr uint32_t TEST_LEAK_MAX_HANDLES = 12;
+constexpr uint32_t TEST_LEAK_MAX_GUI_OBJECTS = 8;
+
+// SDL 3.4.22 itself leaks one handle each time its joystick part is started and stopped (found
+// tonight; plain SDL_Init/SDL_Quit does it too). Games start it once, so only these restarts see
+// it: the platform check allows exactly that much.
+constexpr uint32_t TEST_SDL_HANDLES_PER_RESTART = 1;
+
+struct TestResources
+{
+    uint64_t private_bytes;
+    uint64_t gpu_bytes;
+    uint32_t handles;
+    uint32_t gdi_objects;
+    uint32_t user_objects;
+};
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -337,6 +368,12 @@ static void test_platform_misuse(TestRun* run, PlatformState* platform);
 static void test_minimized_window(TestRun* run, PlatformState* platform);
 static void test_platform_init_titles(TestRun* run);
 static bool test_window_shows_red(const PlatformState& platform, RendererState* renderer);
+static void test_renderer_leaks(TestRun* run, RendererState* renderer,
+                                const PlatformState& platform);
+static void test_platform_leaks(TestRun* run);
+static TestResources test_measure_resources();
+static bool test_resources_grew_little(const TestResources& before, const TestResources& after,
+                                       const char* what, uint32_t allowed_handles);
 static void test_renderer_chaos(TestRun* run, RendererState* renderer,
                                 const PlatformState& platform);
 static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup);
@@ -466,6 +503,7 @@ int main()
     test_gamma_correct(&run, &renderer, platform);
     test_renderer_misuse(&run, &renderer, platform);
     test_renderer_chaos(&run, &renderer, platform);
+    test_renderer_leaks(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
     test_arena_edges(&run);
@@ -490,6 +528,7 @@ int main()
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
     test_platform_init_titles(&run);
+    test_platform_leaks(&run);
 
     log_output("%u checks, %u failed", run.checks, run.failures);
     return run.failures == 0 ? 0 : 1;
@@ -1192,12 +1231,12 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     }
     renderer_set_render_target(renderer, RendererTextureHandle{});
     renderer_draw_rect(renderer, RendererRect{ 0, 0, 4, 4 }, RendererColor{ 1, 0, 0 });
-    std::array<uint8_t, TEST_FIXED_GAME_WIDTH * TEST_FIXED_GAME_HEIGHT * 4> small = {};
+    std::array<uint8_t, TEST_FIXED_GAME_WIDTH * TEST_FIXED_GAME_HEIGHT * 4> tiny = {};
     int32_t width = 0;
     int32_t height = 0;
-    captured = renderer_capture_frame(renderer, small.data(), small.size(), &width, &height);
+    captured = renderer_capture_frame(renderer, tiny.data(), tiny.size(), &width, &height);
     renderer_end_frame(renderer);
-    test_check(run, started && captured && small[0] == CHANNEL_MAX && small[1] == 0,
+    test_check(run, started && captured && tiny[0] == CHANNEL_MAX && tiny[1] == 0,
                "guessed handles can't draw into, draw from or destroy the game image");
 
     // A size the GPU refuses: the renderer stops cleanly, and every call is safe afterwards.
@@ -1208,7 +1247,7 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     renderer_clear(renderer, RendererColor{ 1, 0, 0 });
     renderer_set_render_target(renderer, RendererTextureHandle{});
     renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
-    captured = renderer_capture_frame(renderer, small.data(), small.size(), &width, &height);
+    captured = renderer_capture_frame(renderer, tiny.data(), tiny.size(), &width, &height);
     renderer_end_frame(renderer);
     renderer_wait_for_frame(renderer);
     test_check(run, !captured && !renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE),
@@ -1646,6 +1685,156 @@ static bool test_window_shows_red(const PlatformState& platform, RendererState* 
     ReleaseDC(nullptr, screen);
     ShowWindow(window, SW_HIDE);
     return printed && red * 100 >= TEST_MIN_RED_PERCENT * WINDOW_SIZE * WINDOW_SIZE;
+}
+
+// Restarts the renderer in turn plain, with a fixed game size, anti-aliased and gamma-correct,
+// each time with textures, render targets, a shader and a font left alive for renderer_shutdown
+// to free. Leaves a plain renderer running.
+static void test_renderer_leaks(TestRun* run, RendererState* renderer,
+                                const PlatformState& platform)
+{
+    TestResources before = {};
+    for (uint32_t round = 0; round < TEST_LEAK_WARMUP + TEST_LEAK_RENDERER_ROUNDS; ++round)
+    {
+        if (round == TEST_LEAK_WARMUP)
+        {
+            before = test_measure_resources();
+        }
+
+        renderer_shutdown(renderer);
+        RendererDescription description = {};
+        description.native_window = platform.window_handle;
+        description.width = WINDOW_SIZE;
+        description.height = WINDOW_SIZE;
+        description.game_width = round % 4 == 1 ? TEST_FIXED_GAME_WIDTH : 0;
+        description.game_height = round % 4 == 1 ? TEST_FIXED_GAME_HEIGHT : 0;
+        description.multisample_count = round % 4 == 2 ? ANTI_ALIASING_SAMPLES : 1;
+        description.gamma_correct = round % 4 == 3;
+        if (!renderer_init(renderer, description))
+        {
+            test_check(run, false, "the renderer restarts for the leak test");
+            return;
+        }
+
+        static uint32_t big_pixels[TEST_LEAK_TEXTURE_SIZE * TEST_LEAK_TEXTURE_SIZE];
+        RendererTextureDescription big = { TEST_LEAK_TEXTURE_SIZE, TEST_LEAK_TEXTURE_SIZE,
+                                           big_pixels };
+        big.filter = round % 2 ? RendererTextureFilter::SMOOTH : RendererTextureFilter::PIXEL;
+        for (uint32_t index = 0; index < TEST_LEAK_TEXTURES; ++index)
+        {
+            if (index % 2 == 0)
+            {
+                renderer_create_render_target(renderer, TEST_LEAK_TEXTURE_SIZE,
+                                              TEST_LEAK_TEXTURE_SIZE);
+            }
+            else
+            {
+                renderer_create_texture(renderer, big);
+            }
+        }
+        test_create_shader(renderer, RED_SHADER);
+        Font font = {};
+        font_init(&font, renderer);
+        renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+        font_draw_text(renderer, font, "LEAK", 0, 0, 1, RendererColor{ 1, 1, 1 });
+        renderer_end_frame(renderer);
+    }
+
+    TestResources after = test_measure_resources();
+    test_check(run, test_resources_grew_little(before, after, "renderer", 0),
+               "restarting the renderer 30 times leaks no memory, handles or GPU memory");
+    test_check(run, test_restart_renderer(renderer, platform, 1),
+               "the plain renderer starts again after the leak test");
+}
+
+// Starts and stops the platform (window, class, SDL) many times; after the main platform is down.
+static void test_platform_leaks(TestRun* run)
+{
+    TestResources before = {};
+    bool all_started = true;
+    for (uint32_t round = 0; round < TEST_LEAK_WARMUP + TEST_LEAK_PLATFORM_ROUNDS; ++round)
+    {
+        if (round == TEST_LEAK_WARMUP)
+        {
+            before = test_measure_resources();
+        }
+
+        PlatformState platform = {};
+        PlatformDescription description = { "leak test", WINDOW_SIZE, WINDOW_SIZE };
+        description.window_mode = round % 2 ? PlatformWindowMode::BORDERLESS_FULLSCREEN
+                                            : PlatformWindowMode::WINDOWED;
+        all_started = all_started && platform_init(&platform, description);
+        platform_set_text_input(&platform, true);
+        platform_set_cursor_confined(&platform, true);
+        platform_set_cursor_visible(&platform, false);
+        platform_poll_events(&platform);
+        platform_shutdown(&platform);
+    }
+
+    TestResources after = test_measure_resources();
+    test_check(run, all_started, "the platform starts every time");
+    uint32_t sdl_handles = TEST_LEAK_PLATFORM_ROUNDS * TEST_SDL_HANDLES_PER_RESTART;
+    test_check(run, test_resources_grew_little(before, after, "platform", sdl_handles),
+               "starting and stopping the platform 20 times leaks nothing but SDL's known handle");
+}
+
+static TestResources test_measure_resources()
+{
+    TestResources resources = {};
+    HANDLE process = GetCurrentProcess();
+    PROCESS_MEMORY_COUNTERS_EX memory = {};
+    memory.cb = sizeof(memory);
+    if (GetProcessMemoryInfo(process, (PROCESS_MEMORY_COUNTERS*)&memory, sizeof(memory)))
+    {
+        resources.private_bytes = memory.PrivateUsage;
+    }
+
+    DWORD handles = 0;
+    GetProcessHandleCount(process, &handles);
+    resources.handles = handles;
+    resources.gdi_objects = GetGuiResources(process, GR_GDIOBJECTS);
+    resources.user_objects = GetGuiResources(process, GR_USEROBJECTS);
+
+    // GPU memory this process uses on the fast GPU (the one the renderer picks).
+    IDXGIFactory6* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), (void**)&factory)))
+    {
+        IDXGIAdapter3* adapter = nullptr;
+        if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                          __uuidof(IDXGIAdapter3),
+                                                          (void**)&adapter)))
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+            if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                                        &info)))
+            {
+                resources.gpu_bytes = info.CurrentUsage;
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    return resources;
+}
+
+// Logs the growth and returns whether every measure stayed under its limit (handles: the limit
+// plus allowed_handles known to leak elsewhere).
+static bool test_resources_grew_little(const TestResources& before, const TestResources& after,
+                                       const char* what, uint32_t allowed_handles)
+{
+    int64_t private_growth = (int64_t)after.private_bytes - (int64_t)before.private_bytes;
+    int64_t gpu_growth = (int64_t)after.gpu_bytes - (int64_t)before.gpu_bytes;
+    int32_t handle_growth = (int32_t)after.handles - (int32_t)before.handles;
+    int32_t gdi_growth = (int32_t)after.gdi_objects - (int32_t)before.gdi_objects;
+    int32_t user_growth = (int32_t)after.user_objects - (int32_t)before.user_objects;
+    log_info("Leak check (%s): private %+lld KB, GPU %+lld KB, handles %+d, GDI %+d, USER %+d",
+             what, private_growth / 1024, gpu_growth / 1024, handle_growth, gdi_growth,
+             user_growth);
+    return private_growth < (int64_t)TEST_LEAK_MAX_PRIVATE_BYTES &&
+           gpu_growth < (int64_t)TEST_LEAK_MAX_GPU_BYTES &&
+           handle_growth < (int32_t)(TEST_LEAK_MAX_HANDLES + allowed_handles) &&
+           gdi_growth < (int32_t)TEST_LEAK_MAX_GUI_OBJECTS &&
+           user_growth < (int32_t)TEST_LEAK_MAX_GUI_OBJECTS;
 }
 
 // Draws a red square at the top-left and returns whether it shows.
@@ -3054,16 +3243,16 @@ static void test_scissor(TestRun* run, RendererState* renderer)
                "an empty scissor cuts everything, an off-screen one is clamped");
 
     // Changing the scissor starts a new draw; setting the same one or clearing twice doesn't.
-    RendererRect small = { 0, 0, 1, 1 };
+    RendererRect tiny = { 0, 0, 1, 1 };
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_set_scissor(renderer, test_square(0, 0));
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_set_scissor(renderer, test_square(0, 0));
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_clear_scissor(renderer);
     renderer_clear_scissor(renderer);
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_end_frame(renderer);
     RendererFrameStats stats = renderer_get_frame_stats(*renderer);
     test_check(run, stats.quads == 4 && stats.draw_calls == 3,
@@ -3288,10 +3477,10 @@ static void test_smooth_textures(TestRun* run, RendererState* renderer)
     checker_description.filter = RendererTextureFilter::SMOOTH;
     RendererTextureHandle checker_smooth = renderer_create_texture(renderer, checker_description);
 
-    float small = (float)CHECKER_DRAWN_SIZE;
+    float tiny = (float)CHECKER_DRAWN_SIZE;
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
-    renderer_draw_texture(renderer, checker_crisp, RendererRect{ 0, 0, small, small });
-    renderer_draw_texture(renderer, checker_smooth, RendererRect{ small, 0, small, small });
+    renderer_draw_texture(renderer, checker_crisp, RendererRect{ 0, 0, tiny, tiny });
+    renderer_draw_texture(renderer, checker_smooth, RendererRect{ tiny, 0, tiny, tiny });
     captured = test_capture(renderer, pixels.data(), pixels.size());
 
     const uint8_t* picked = pixels.data() + (2 * WINDOW_SIZE + 2) * RGBA_BYTES_PER_PIXEL;
@@ -3408,15 +3597,15 @@ static void test_shader_textures(TestRun* run, RendererState* renderer)
                "a render target works as a shader texture");
 
     // The same textures again don't split the batch; different ones do.
-    RendererRect small = { 0, 0, 1, 1 };
+    RendererRect tiny = { 0, 0, 1, 1 };
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_set_shader(renderer, mask_shader);
     renderer_set_shader_textures(renderer, &mask, 1);
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_set_shader_textures(renderer, &mask, 1);
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_set_shader_textures(renderer, &edge, 1);
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_end_frame(renderer);
     RendererFrameStats stats = renderer_get_frame_stats(*renderer);
     test_check(run, stats.quads == 3 && stats.draw_calls == 2,
@@ -3449,7 +3638,7 @@ static void test_shader_textures(TestRun* run, RendererState* renderer)
     renderer_set_render_target(renderer, light);
     renderer_set_shader(renderer, show_shader);
     renderer_set_shader_textures(renderer, light_second, 2);
-    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, tiny, RendererColor{ 1, 1, 1 });
     renderer_end_frame(renderer);
     test_check(run, !renderer_is_device_lost(*renderer),
                "reading the target being drawn into is skipped safely");
@@ -3727,10 +3916,10 @@ static void test_texture_updates(TestRun* run, RendererState* renderer)
     renderer_draw_texture(renderer, smooth, first_row);
     renderer_draw_texture(renderer, smooth, RendererRect{ 0, 2 * SQUARE_SIZE, 2, 2 });
     captured = test_capture(renderer, pixels.data(), pixels.size());
-    const uint8_t* small = pixels.data() + (2 * (int32_t)SQUARE_SIZE * WINDOW_SIZE) *
+    const uint8_t* tiny = pixels.data() + (2 * (int32_t)SQUARE_SIZE * WINDOW_SIZE) *
                                                RGBA_BYTES_PER_PIXEL;
     test_check(run, updated && captured && test_square_is(pixels.data(), 0, 0, blue) &&
-                        small[2] == CHANNEL_MAX && small[0] == 0,
+                        tiny[2] == CHANNEL_MAX && tiny[0] == 0,
                "a SMOOTH texture's update shows, mipmaps included");
 
     // Refusals: a texture that isn't updatable, a region outside the texture.

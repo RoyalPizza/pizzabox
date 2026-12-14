@@ -58,7 +58,7 @@ cl %FLAGS% src\main.cpp %ENGINE_OBJECTS% obj\pizzabox.res /Fe:bin\pizzabox.exe /
 if errorlevel 1 exit /b 1
 cl %FLAGS% tools\benchmark.cpp %ENGINE_OBJECTS% /Fe:bin\benchmark.exe /link %LINK_FLAGS% %LIBS%
 if errorlevel 1 exit /b 1
-cl %FLAGS% tools\engine_tests.cpp %ENGINE_OBJECTS% obj\pizzabox.res /Fe:bin\engine_tests.exe /link %LINK_FLAGS% %LIBS%
+cl %FLAGS% tools\engine_tests.cpp %ENGINE_OBJECTS% obj\pizzabox.res /Fe:bin\engine_tests.exe /link %LINK_FLAGS% %LIBS% psapi.lib
 if errorlevel 1 exit /b 1
 cl %FLAGS% tools\pack_resources.cpp obj\log.obj obj\file.obj /Fe:bin\pack_resources.exe /link %LINK_FLAGS%
 if errorlevel 1 exit /b 1
