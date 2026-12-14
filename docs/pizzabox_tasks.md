@@ -93,6 +93,24 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 8: Compare With Godot
+**Status:** Done. `python tools/compare_godot.py` (after `build.bat release`) runs the same scenes in pizzabox and in Godot 4.7.2 (exported release build, `tools/godot-comparison`) and prints them side by side. Same window, textures, sprite counts and scatter formula, vsync off. Godot runs each scene three ways: `draw` (one `_draw()` call, like pizzabox), `nodes` (a `Sprite2D` each) and `multimesh` (Godot's fastest path).
+
+Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants and 2 renderers (Compatibility, Forward+ D3D12):
+
+| Scene | pizzabox | Godot best | Godot slower by |
+| --- | --- | --- | --- |
+| sprites 1k | 0.29 ms | 0.42 ms (multimesh) | 1.4x |
+| sprites 10k | 0.32 ms | 3.80 ms (multimesh) | 12x |
+| sprites 100k | 1.07 ms | 28.3 ms (multimesh) | 26x |
+| sprites 10k, 3 textures mixed | 0.32 ms | 5.68 ms (multimesh) | 18x |
+| rects 10k | 0.32 ms | 3.94 ms (multimesh) | 12x |
+| rects 100k | 1.11 ms | 40.7 ms (multimesh) | 37x |
+
+- Most of Godot's time is CPU: GDScript computing positions and the scene tree pushing them. Its GPU time is also 5-15x higher at 100k sprites (4.4-14 ms against 0.88 ms).
+- Executable size: pizzabox 0.2 MB, Godot export 109 MB.
+- Averages include this laptop's occasional ~0.5 s GPU stalls, which hit both engines; look at p99 as well when rerunning.
+
 ## Future Goals
 - Tilemap + collision
 - Overworld movement + encounters
