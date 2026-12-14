@@ -93,6 +93,53 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 23: Platform Layer Audit
+**Status:** Audited, nothing built yet. Each item is to be discussed before it is built.
+
+Measured (Release, 2026-12-14): an empty message poll costs 0.005 us, and each queued message
+0.67 us (real mice merge their moves, so a queue that long doesn't happen). QPC ticks are 100 ns.
+`Sleep(1)` takes 14.8 ms; a high-resolution waitable timer asked for 0.5 ms takes 1.25 ms.
+Frame pacing with vsync is not measured yet: the screen was locked, so nothing was displayed.
+
+Bugs and reliability:
+
+1. **The game freezes while the window is dragged or resized.** Windows runs its own move loop
+   inside `DispatchMessage`, so `platform_poll_events` doesn't return until the mouse is let go
+   (measured: no frames for all of a 507 ms move). Audio keeps playing.
+2. **Presses shorter than one frame are lost.** The game only sees "down now", so a key that
+   goes down and up between two polls is never seen (measured).
+3. **DPI.** Window borders are sized with the main monitor's DPI, not the DPI of the monitor the
+   window opens on, and `WM_DPICHANGED` is ignored. On a 150% monitor a 1280x720 window gets a
+   1274x703 client area, and the demo's 640x360 game drops from 2x to 1x with big black bars.
+   The window size is also not scaled by DPI (tiny at 200%).
+4. **Focus loss** resets the mouse position to (0, 0) (measured), and the game can't tell it lost
+   focus (to pause or mute).
+5. **Release builds open a console window** (`main()` entry point, console subsystem). Docs
+   disagree on where the entry point goes (the repo doc says `WinMain` in `platform_win32.cpp`);
+   tied to the file logging decision.
+
+Missing features:
+
+6. **Text input**: `WM_CHAR` as UTF-8 text per poll.
+7. **Borderless fullscreen** toggle, plus runtime title, size and minimum size.
+8. **Gamepad** (XInput: 4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree:
+   the Claude Doc is controller first with last-used device tracking and button glyphs; the repo
+   doc only has raw keyboard and mouse.
+9. **Action mapping and pressed/released.** Docs disagree: the Claude Doc puts it in the engine
+   with TOML bindings and game code only asks about actions; this file says the game layer.
+10. **More keys and buttons**: numpad, Delete/Insert/Home/End/PgUp/PgDn, punctuation, left/right
+    modifiers apart, mouse buttons 4 and 5, horizontal wheel, and keys by physical position
+    (WASD stays WASD on AZERTY).
+11. **Cursor control**: hide/show, keep it inside the window, a "mouse is in the window" flag.
+12. **Raw mouse** (relative motion): only for aiming with a hidden cursor; low priority in 2D.
+13. **Frame cap** when vsync is off or the window is in the background (now 100% CPU and GPU).
+    Needs the high-resolution timer, since `Sleep` is 15 ms coarse.
+14. Lower: window icon, clipboard, files dropped on the window.
+
+Speed: nothing needed. Polling is free and input is already read right after the frame wait.
+The only lever is the renderer's frame latency (1 instead of 2 cuts up to a frame of input lag);
+measure vsync pacing with the screen unlocked first.
+
 ## Goal 22: Stress Test After The Renderer Features
 **Status:** Done. `bin/benchmark.exe [msaa <samples>] [gamma]`.
 
@@ -217,6 +264,8 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 ## Open Decisions (for the user)
 
 - **Which design doc wins**: the Claude Doc outline or `docs/pizzabox_design_architecture.md` (see `CLAUDE.md`). Blocks gamepad input and action mapping, entities, physics, tilemap format and logging.
+- **Platform audit (Goal 23)**: which items to build. Gamepad (8) and action mapping (9) also
+  wait on the design doc decision; the entry point (5) on the file logging decision.
 - **BC7 encoder**: the renderer loads BC1/BC3/BC7, but nothing compresses art yet. Pick a build-time encoder library (e.g. bc7enc_rdo, or Microsoft's DirectXTex) or skip compression.
 - **Vulkan backend**: on hold until there is a Linux machine. The shader tool would also emit SPIR-V.
 - **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file.
