@@ -2028,6 +2028,19 @@ static void test_game_updates(TestRun* run)
                "the fixed update keeps the previous step for blending");
 
     game_shutdown(&game);
+
+    // An arena that can't be had fails game_init, which frees the ones it already made.
+    log_info("The next error is expected: the test asks the game for an impossible arena");
+    TestResources before = test_measure_resources();
+    sizes.level_arena_size = TEST_ARENA_IMPOSSIBLE_SIZE;
+    sizes.permanent_arena_size = TEST_LEAK_MAX_PRIVATE_BYTES;
+    GameState failed = {};
+    bool started = game_init(&failed, sizes);
+    TestResources after = test_measure_resources();
+    test_check(run, !started && failed.permanent_arena.base == nullptr &&
+                    failed.frame_arena.base == nullptr &&
+                    after.private_bytes < before.private_bytes + TEST_LEAK_MAX_PRIVATE_BYTES / 2,
+               "a game that can't get its arenas fails and frees the ones it made");
 }
 
 // The client area is the size asked for, and stays that size in pixels when the window moves to
