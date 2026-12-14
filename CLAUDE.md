@@ -22,3 +22,9 @@ Follow the standards in the dev-standards repo: https://github.com/RoyalPizza/de
 - C++: [`cpp/cpp.md`](https://github.com/RoyalPizza/dev-standards/blob/main/cpp/cpp.md), covering the allowed C++ subset, structs plus free functions, switch dispatch and script-only builds.
 - Git: [`git/git.md`](https://github.com/RoyalPizza/dev-standards/blob/main/git/git.md).
 - File naming and general conventions: see the repo's `README.md`.
+
+### Exceptions to the standards
+
+- **Memory.** Game engine memory is a special case. Engine and game data live in arenas
+  (`src/memory/arena.hpp`), not in `std::vector` / `std::string` / `new`. Fixed-size arrays and
+  buffers inside arena memory are fine. This overrides the C++ standard's Memory section.

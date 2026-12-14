@@ -1,82 +1,124 @@
+#include "core/file.hpp"
+#include "core/log.hpp"
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef int16_t i16;
+constexpr int EXPECTED_ARGUMENT_COUNT = 4;
+constexpr uint32_t SAMPLE_RATE = 44100;
+constexpr uint16_t CHANNEL_COUNT = 1;
+constexpr uint16_t BITS_PER_SAMPLE = 16;
+constexpr uint32_t BITS_PER_BYTE = 8;
+constexpr uint16_t WAV_FORMAT_PCM = 1;
+constexpr uint32_t WAV_FMT_CHUNK_SIZE = 16;
+constexpr uint32_t WAV_HEADER_SIZE_AFTER_RIFF = 36;
+constexpr float TWO_PI = 6.28318530718f;
+constexpr float TONE_VOLUME = 0.25f;
+constexpr float SAMPLE_MAX = 32767.0f;
 
-static bool WriteExact(FILE* file, const void* data, u32 size)
+struct Tone
+{
+    float frequency;
+    float seconds;
+};
+
+constexpr Tone MUSIC_TONE = { 220.0f, 4.0f };
+constexpr Tone SOUND_EFFECT_A_TONE = { 660.0f, 0.25f };
+constexpr Tone SOUND_EFFECT_B_TONE = { 880.0f, 0.18f };
+
+static bool tone_write_exact(FILE* file, const void* data, uint32_t size);
+static bool tone_write_header(FILE* file, uint32_t data_size);
+static bool tone_write_samples(FILE* file, Tone tone, uint32_t sample_count);
+static bool tone_write_file(const char* path, Tone tone);
+
+int main(int argc, char** argv)
+{
+    if (argc != EXPECTED_ARGUMENT_COUNT)
+    {
+        log_error("usage: generate_audio_assets <music.wav> <sfx_a.wav> <sfx_b.wav>");
+        return 1;
+    }
+
+    bool written = tone_write_file(argv[1], MUSIC_TONE) &&
+                   tone_write_file(argv[2], SOUND_EFFECT_A_TONE) &&
+                   tone_write_file(argv[3], SOUND_EFFECT_B_TONE);
+
+    return written ? 0 : 1;
+}
+
+static bool tone_write_exact(FILE* file, const void* data, uint32_t size)
 {
     return fwrite(data, 1, size, file) == size;
 }
 
-static bool WriteTone(const char* path, float frequency, float seconds)
+static bool tone_write_header(FILE* file, uint32_t data_size)
 {
-    FILE* file = 0;
-    fopen_s(&file, path, "wb");
-    if (!file)
+    const uint16_t block_align = (uint16_t)((CHANNEL_COUNT * BITS_PER_SAMPLE) / BITS_PER_BYTE);
+    const uint32_t byte_rate = SAMPLE_RATE * block_align;
+    const uint32_t riff_size = WAV_HEADER_SIZE_AFTER_RIFF + data_size;
+
+    return tone_write_exact(file, "RIFF", 4) &&
+           tone_write_exact(file, &riff_size, sizeof(riff_size)) &&
+           tone_write_exact(file, "WAVE", 4) &&
+           tone_write_exact(file, "fmt ", 4) &&
+           tone_write_exact(file, &WAV_FMT_CHUNK_SIZE, sizeof(WAV_FMT_CHUNK_SIZE)) &&
+           tone_write_exact(file, &WAV_FORMAT_PCM, sizeof(WAV_FORMAT_PCM)) &&
+           tone_write_exact(file, &CHANNEL_COUNT, sizeof(CHANNEL_COUNT)) &&
+           tone_write_exact(file, &SAMPLE_RATE, sizeof(SAMPLE_RATE)) &&
+           tone_write_exact(file, &byte_rate, sizeof(byte_rate)) &&
+           tone_write_exact(file, &block_align, sizeof(block_align)) &&
+           tone_write_exact(file, &BITS_PER_SAMPLE, sizeof(BITS_PER_SAMPLE)) &&
+           tone_write_exact(file, "data", 4) &&
+           tone_write_exact(file, &data_size, sizeof(data_size));
+}
+
+static bool tone_write_samples(FILE* file, Tone tone, uint32_t sample_count)
+{
+    for (uint32_t sample_index = 0; sample_index < sample_count; ++sample_index)
     {
-        return false;
-    }
+        float time = (float)sample_index / (float)SAMPLE_RATE;
 
-    const u32 sample_rate = 44100;
-    const u16 channels = 1;
-    const u16 bits_per_sample = 16;
-    const u16 block_align = (u16)((channels * bits_per_sample) / 8);
-    const u32 sample_count = (u32)(seconds * (float)sample_rate);
-    const u32 data_size = sample_count * block_align;
-    const u32 riff_size = 36 + data_size;
-    const u32 fmt_size = 16;
-    const u16 audio_format = 1;
-    const u32 byte_rate = sample_rate * block_align;
-
-    WriteExact(file, "RIFF", 4);
-    WriteExact(file, &riff_size, sizeof(riff_size));
-    WriteExact(file, "WAVE", 4);
-    WriteExact(file, "fmt ", 4);
-    WriteExact(file, &fmt_size, sizeof(fmt_size));
-    WriteExact(file, &audio_format, sizeof(audio_format));
-    WriteExact(file, &channels, sizeof(channels));
-    WriteExact(file, &sample_rate, sizeof(sample_rate));
-    WriteExact(file, &byte_rate, sizeof(byte_rate));
-    WriteExact(file, &block_align, sizeof(block_align));
-    WriteExact(file, &bits_per_sample, sizeof(bits_per_sample));
-    WriteExact(file, "data", 4);
-    WriteExact(file, &data_size, sizeof(data_size));
-
-    for (u32 sample_index = 0; sample_index < sample_count; ++sample_index)
-    {
-        float t = (float)sample_index / (float)sample_rate;
+        // Short tones fade out so they end without a click; long ones loop at full volume.
         float envelope = 1.0f;
-        if (seconds < 1.0f)
+        if (tone.seconds < 1.0f)
         {
-            envelope = 1.0f - (t / seconds);
+            envelope = 1.0f - (time / tone.seconds);
         }
 
-        float sample = sinf(t * frequency * 6.28318530718f) * 0.25f * envelope;
-        i16 value = (i16)(sample * 32767.0f);
-        WriteExact(file, &value, sizeof(value));
+        float sample = sinf(time * tone.frequency * TWO_PI) * TONE_VOLUME * envelope;
+        int16_t value = (int16_t)(sample * SAMPLE_MAX);
+
+        if (!tone_write_exact(file, &value, sizeof(value)))
+        {
+            return false;
+        }
     }
 
-    fclose(file);
     return true;
 }
 
-int main(int argc, char** argv)
+static bool tone_write_file(const char* path, Tone tone)
 {
-    if (argc != 4)
+    FILE* file = file_open(path, "wb");
+    if (!file)
     {
-        printf("usage: generate_audio_assets <music.wav> <sfx_a.wav> <sfx_b.wav>\n");
-        return 1;
+        log_error("Failed to open %s", path);
+        return false;
     }
 
-    if (!WriteTone(argv[1], 220.0f, 4.0f) ||
-        !WriteTone(argv[2], 660.0f, 0.25f) ||
-        !WriteTone(argv[3], 880.0f, 0.18f))
+    uint32_t sample_count = (uint32_t)(tone.seconds * (float)SAMPLE_RATE);
+    uint32_t data_size = sample_count * (CHANNEL_COUNT * BITS_PER_SAMPLE / BITS_PER_BYTE);
+
+    bool written = tone_write_header(file, data_size) &&
+                   tone_write_samples(file, tone, sample_count);
+
+    if (fclose(file) != 0 || !written)
     {
-        return 1;
+        log_error("Failed to write %s", path);
+        return false;
     }
 
-    return 0;
+    log_output("wrote %s", path);
+    return true;
 }

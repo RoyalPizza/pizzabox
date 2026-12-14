@@ -1,0 +1,75 @@
+# pizzabox Implementation Tasks
+
+**Strict Rules**:
+- C++20 files, but use a pure C-style programming model: structs plus free functions.
+- Use arenas for all allocations.
+- Build with `build.bat` (MSVC `cl` called directly); no build system.
+- Third-party libraries are linked as static `.lib` files.
+
+## Goal 1: Hello World Game Loop + RGB Triangle
+**Status:** Coded and builds on Windows.
+
+- Set up full folder structure.
+- Add build configuration for MSVC.
+- Implement logging system.
+- Implement platform layer with Win32 window + input through `platform.hpp`.
+- Implement renderer layer with DirectX 11 and a basic triangle through `renderer.hpp`.
+- Implement GameState + main loop.
+- **End Result**: Rotating RGB triangle in a window.
+
+## Goal 2: Memory Allocator
+**Status:** Coded and builds on Windows.
+
+- Implement simple tagged arena allocator.
+- Support multiple arenas: permanent, frame, level.
+- Integrate arenas into GameState.
+- All future systems use arena memory.
+- **No visual result**: focus on infrastructure.
+
+## Goal 3: Resource System + Packing
+**Status:** Coded and builds on Windows.
+
+- ResourceManager with loose + packed modes.
+- Simple `.pak` format with header: type, size, path, data.
+- Texture loading for ASCII PPM files.
+- Packer tool builds `data.pak` from sample textures.
+- **End Result**: Scene with 3 packed textures rendered.
+
+## Goal 4: Simple Text Rendering
+**Status:** Coded and builds on Windows.
+
+- Bitmap font atlas approach.
+- Font system using resource textures.
+- Draw text with scaling and color.
+- **End Result**: `HELLO WORLD` in multiple sizes/colors.
+
+## Goal 5: Audio System
+**Status:** Coded and builds on Windows.
+
+- Extend Resource System for audio files.
+- AudioManager backend currently uses XAudio2; keep it isolated behind `audio.hpp` so miniaudio can replace it when added.
+- Voice pool for concurrent sounds.
+- **End Result**: Looping background music + periodic random sound effects.
+
+## Goal 6: Replace CMake With Build Scripts
+**Status:** Done. `build.bat` builds Debug and Release; CMake removed. Repo moved to the dev-standards layout (`src/`, `.hpp`, `docs/`, `#pragma once`, root-relative includes). `build.sh` for Linux comes later.
+
+- Remove `CMakeLists.txt` and the `build/` folder; follow the dev-standards "Building" rules (no build system, plain scripts calling the compiler).
+- Add `build.bat` in the project root that calls MSVC `cl` directly: objects to `obj/`, output to `bin/`, Debug by default, `release` as the first argument for an optimized build, C++20, `/W4 /WX`.
+- Compile vendored `tomlc99` separately with warnings off (`/W0`), and include its headers as external (`/external:I` + `/external:W0`).
+- Build the tools (`pack_resources`, `generate_audio_assets`) from the script, then generate the audio assets and pack `data.pak`, as the CMake custom commands do now.
+- Link the same libraries: `user32 gdi32 ole32 d3d11 dxgi d3dcompiler xaudio2`.
+- Update `pizzabox.10x` build/rebuild commands to call `build.bat`, with the Visual Studio environment enabled so `cl` is on the PATH.
+- Update the "Build with CMake" rule at the top of this file and the CMake mention in `docs/pizzabox_design_architecture.md`.
+- **End Result**: `build.bat` produces the same `bin/pizzabox.exe` and `data.pak` as the CMake build, with no CMake in the repo.
+
+## Future Goals
+- Tilemap + collision
+- Overworld movement + encounters
+- Battle system
+- Monster database (TOML)
+- Save system
+- Editor tools with ImGui
+- `build.sh` for Linux (maybe a "nob"-style C++ build instead)
+
+**Next Action**: Pick which design doc is authoritative (see `CLAUDE.md`). `docs/pizzabox_design_architecture.md` still describes the old `Struct_Action(Struct* s)` naming.

@@ -1,0 +1,417 @@
+#include "resources/resource_manager.hpp"
+
+#include "core/file.hpp"
+#include "core/log.hpp"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+constexpr uint64_t RESOURCE_DATA_ALIGNMENT = 16;
+constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
+constexpr int32_t RGBA_CHANNEL_MAX = 255;
+
+static bool resource_read_exact(FILE* file, void* data, uint64_t size);
+static bool resource_copy_path(char* target, uint64_t target_size, const char* source);
+static bool resource_load_pack(ResourceManager* manager, const char* pack_path);
+static bool resource_load_pack_entry(ResourceManager* manager, FILE* file, ResourceEntry* entry);
+static ResourceEntry* resource_find_entry(ResourceManager* manager,
+                                          const char* path,
+                                          ResourceType type);
+static bool resource_load_loose_file(ResourceManager* manager,
+                                     const char* path,
+                                     ResourceType type,
+                                     ResourceEntry* entry);
+static RendererTextureHandle resource_find_texture(const ResourceManager& manager,
+                                                   const char* path);
+static bool resource_read_ppm_number(const uint8_t* data,
+                                     uint64_t data_size,
+                                     uint64_t* cursor,
+                                     int32_t* value);
+static bool resource_decode_ppm_to_rgba(Arena* arena,
+                                        const uint8_t* data,
+                                        uint64_t data_size,
+                                        int32_t* width,
+                                        int32_t* height,
+                                        uint8_t** rgba_pixels);
+
+void resource_manager_init(ResourceManager* manager,
+                           Arena* arena,
+                           RendererState* renderer,
+                           const char* pack_path)
+{
+    *manager = {};
+    manager->arena = arena;
+    manager->renderer = renderer;
+
+    if (!resource_load_pack(manager, pack_path))
+    {
+        log_warning("Resource pack '%s' not loaded; loading loose files from disk", pack_path);
+    }
+}
+
+RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, const char* path)
+{
+    RendererTextureHandle existing = resource_find_texture(*manager, path);
+    if (existing.value != 0)
+    {
+        return existing;
+    }
+
+    if (manager->texture_count >= RESOURCE_MAX_TEXTURES)
+    {
+        log_error("Texture resource table is full; can't load '%s'", path);
+        return {};
+    }
+
+    ResourceEntry loose_entry = {};
+    ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::TEXTURE);
+
+    if (!entry)
+    {
+        if (!resource_load_loose_file(manager, path, ResourceType::TEXTURE, &loose_entry))
+        {
+            return {};
+        }
+
+        entry = &loose_entry;
+    }
+
+    int32_t width = 0;
+    int32_t height = 0;
+    uint8_t* rgba_pixels = nullptr;
+
+    if (!resource_decode_ppm_to_rgba(manager->arena, entry->data, entry->data_size,
+                                     &width, &height, &rgba_pixels))
+    {
+        log_error("Failed to decode texture '%s'", path);
+        return {};
+    }
+
+    RendererTextureDescription texture_description = {};
+    texture_description.width = width;
+    texture_description.height = height;
+    texture_description.rgba_pixels = rgba_pixels;
+
+    RendererTextureHandle handle = renderer_create_texture(manager->renderer,
+                                                           texture_description);
+    if (handle.value == 0)
+    {
+        log_error("Renderer could not create texture '%s'", path);
+        return {};
+    }
+
+    ResourceTexture* texture = manager->textures + manager->texture_count;
+    if (!resource_copy_path(texture->path, sizeof(texture->path), path))
+    {
+        log_error("Texture path '%s' is too long to cache", path);
+        return handle;
+    }
+
+    texture->renderer_texture = handle;
+    texture->width = width;
+    texture->height = height;
+    manager->texture_count += 1;
+
+    return handle;
+}
+
+bool resource_manager_load_audio(ResourceManager* manager,
+                                 const char* path,
+                                 const uint8_t** data,
+                                 uint64_t* data_size)
+{
+    ResourceEntry loose_entry = {};
+    ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::AUDIO);
+
+    if (!entry)
+    {
+        if (!resource_load_loose_file(manager, path, ResourceType::AUDIO, &loose_entry))
+        {
+            return false;
+        }
+
+        entry = &loose_entry;
+    }
+
+    *data = entry->data;
+    *data_size = entry->data_size;
+    return true;
+}
+
+static bool resource_read_exact(FILE* file, void* data, uint64_t size)
+{
+    return fread(data, 1, (size_t)size, file) == size;
+}
+
+static bool resource_copy_path(char* target, uint64_t target_size, const char* source)
+{
+    uint64_t length = (uint64_t)strlen(source);
+    if (length + 1 > target_size)
+    {
+        return false;
+    }
+
+    memcpy(target, source, (size_t)length + 1);
+    return true;
+}
+
+static bool resource_load_pack(ResourceManager* manager, const char* pack_path)
+{
+    FILE* file = file_open(pack_path, "rb");
+    if (!file)
+    {
+        return false;
+    }
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t entry_count = 0;
+
+    bool header_read = resource_read_exact(file, &magic, sizeof(magic)) &&
+                       resource_read_exact(file, &version, sizeof(version)) &&
+                       resource_read_exact(file, &entry_count, sizeof(entry_count));
+
+    if (!header_read)
+    {
+        fclose(file);
+        log_error("Resource pack '%s' has an invalid header", pack_path);
+        return false;
+    }
+
+    if (magic != PAK_MAGIC || version != PAK_VERSION || entry_count > PAK_MAX_ENTRIES)
+    {
+        fclose(file);
+        log_error("Resource pack '%s' is not supported", pack_path);
+        return false;
+    }
+
+    for (uint32_t index = 0; index < entry_count; ++index)
+    {
+        if (!resource_load_pack_entry(manager, file, manager->entries + index))
+        {
+            fclose(file);
+            log_error("Resource pack '%s' entry %u could not be read", pack_path, index);
+            return false;
+        }
+    }
+
+    fclose(file);
+    manager->entry_count = entry_count;
+    manager->packed_mode = true;
+    log_info("Loaded resource pack '%s' with %u entries", pack_path, entry_count);
+    return true;
+}
+
+static bool resource_load_pack_entry(ResourceManager* manager, FILE* file, ResourceEntry* entry)
+{
+    uint32_t type = 0;
+    uint32_t path_length = 0;
+    uint64_t data_size = 0;
+
+    bool metadata_read = resource_read_exact(file, &type, sizeof(type)) &&
+                         resource_read_exact(file, &path_length, sizeof(path_length)) &&
+                         resource_read_exact(file, &data_size, sizeof(data_size));
+
+    if (!metadata_read || path_length == 0 || path_length >= PAK_MAX_PATH_LENGTH)
+    {
+        return false;
+    }
+
+    if (!resource_read_exact(file, entry->path, path_length))
+    {
+        return false;
+    }
+
+    entry->path[path_length] = 0;
+    entry->type = (ResourceType)type;
+    entry->data_size = data_size;
+    entry->data = (uint8_t*)arena_alloc(manager->arena, data_size, RESOURCE_DATA_ALIGNMENT,
+                                        "resource_pack_data");
+
+    if (!entry->data)
+    {
+        return false;
+    }
+
+    return resource_read_exact(file, entry->data, data_size);
+}
+
+static ResourceEntry* resource_find_entry(ResourceManager* manager,
+                                          const char* path,
+                                          ResourceType type)
+{
+    for (uint32_t index = 0; index < manager->entry_count; ++index)
+    {
+        ResourceEntry* entry = manager->entries + index;
+        if (entry->type == type && strcmp(entry->path, path) == 0)
+        {
+            return entry;
+        }
+    }
+
+    return nullptr;
+}
+
+static bool resource_load_loose_file(ResourceManager* manager,
+                                     const char* path,
+                                     ResourceType type,
+                                     ResourceEntry* entry)
+{
+    FILE* file = file_open(path, "rb");
+    if (!file)
+    {
+        log_error("Loose resource '%s' was not found", path);
+        return false;
+    }
+
+    long file_size = -1;
+    if (fseek(file, 0, SEEK_END) == 0)
+    {
+        file_size = ftell(file);
+    }
+
+    if (file_size <= 0 || fseek(file, 0, SEEK_SET) != 0)
+    {
+        fclose(file);
+        log_error("Loose resource '%s' is empty or unreadable", path);
+        return false;
+    }
+
+    entry->data_size = (uint64_t)file_size;
+    entry->data = (uint8_t*)arena_alloc(manager->arena, entry->data_size, RESOURCE_DATA_ALIGNMENT,
+                                        "resource_loose_data");
+
+    if (!entry->data || !resource_read_exact(file, entry->data, entry->data_size))
+    {
+        fclose(file);
+        log_error("Loose resource '%s' could not be read", path);
+        return false;
+    }
+
+    fclose(file);
+    entry->type = type;
+
+    if (!resource_copy_path(entry->path, sizeof(entry->path), path))
+    {
+        log_error("Loose resource path '%s' is too long", path);
+        return false;
+    }
+
+    return true;
+}
+
+static RendererTextureHandle resource_find_texture(const ResourceManager& manager,
+                                                   const char* path)
+{
+    for (uint32_t index = 0; index < manager.texture_count; ++index)
+    {
+        const ResourceTexture* texture = manager.textures + index;
+        if (strcmp(texture->path, path) == 0)
+        {
+            return texture->renderer_texture;
+        }
+    }
+
+    return {};
+}
+
+static bool resource_read_ppm_number(const uint8_t* data,
+                                     uint64_t data_size,
+                                     uint64_t* cursor,
+                                     int32_t* value)
+{
+    while (*cursor < data_size)
+    {
+        uint8_t character = data[*cursor];
+        if (character == '#')
+        {
+            while (*cursor < data_size && data[*cursor] != '\n')
+            {
+                *cursor += 1;
+            }
+        }
+        else if (character == ' ' || character == '\n' || character == '\r' || character == '\t')
+        {
+            *cursor += 1;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (*cursor >= data_size || data[*cursor] < '0' || data[*cursor] > '9')
+    {
+        return false;
+    }
+
+    int32_t result = 0;
+    while (*cursor < data_size && data[*cursor] >= '0' && data[*cursor] <= '9')
+    {
+        result = result * 10 + (data[*cursor] - '0');
+        *cursor += 1;
+    }
+
+    *value = result;
+    return true;
+}
+
+static bool resource_decode_ppm_to_rgba(Arena* arena,
+                                        const uint8_t* data,
+                                        uint64_t data_size,
+                                        int32_t* width,
+                                        int32_t* height,
+                                        uint8_t** rgba_pixels)
+{
+    if (data_size < 2 || data[0] != 'P' || data[1] != '3')
+    {
+        log_error("Only ASCII P3 PPM textures are supported right now");
+        return false;
+    }
+
+    uint64_t cursor = 2;
+    int32_t max_value = 0;
+
+    bool header_read = resource_read_ppm_number(data, data_size, &cursor, width) &&
+                       resource_read_ppm_number(data, data_size, &cursor, height) &&
+                       resource_read_ppm_number(data, data_size, &cursor, &max_value);
+
+    if (!header_read || *width <= 0 || *height <= 0 || max_value <= 0)
+    {
+        return false;
+    }
+
+    uint64_t pixel_count = (uint64_t)(*width) * (uint64_t)(*height);
+    uint64_t pixel_bytes = pixel_count * RGBA_BYTES_PER_PIXEL;
+    uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, alignof(uint8_t), "texture_rgba");
+    if (!pixels)
+    {
+        return false;
+    }
+
+    for (uint64_t pixel_index = 0; pixel_index < pixel_count; ++pixel_index)
+    {
+        int32_t red = 0;
+        int32_t green = 0;
+        int32_t blue = 0;
+
+        bool pixel_read = resource_read_ppm_number(data, data_size, &cursor, &red) &&
+                          resource_read_ppm_number(data, data_size, &cursor, &green) &&
+                          resource_read_ppm_number(data, data_size, &cursor, &blue);
+
+        if (!pixel_read)
+        {
+            return false;
+        }
+
+        uint8_t* pixel = pixels + pixel_index * RGBA_BYTES_PER_PIXEL;
+        pixel[0] = (uint8_t)((red * RGBA_CHANNEL_MAX) / max_value);
+        pixel[1] = (uint8_t)((green * RGBA_CHANNEL_MAX) / max_value);
+        pixel[2] = (uint8_t)((blue * RGBA_CHANNEL_MAX) / max_value);
+        pixel[3] = (uint8_t)RGBA_CHANNEL_MAX;
+    }
+
+    *rgba_pixels = pixels;
+    return true;
+}
