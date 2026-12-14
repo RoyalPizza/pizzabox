@@ -74,6 +74,9 @@
 - Fixed 60 Hz game step with interpolation; on-screen FPS / quads / draws line.
 - D3D debug layer messages go to the log in Debug builds.
 - Release builds use `/GL` + `/LTCG`.
+- GPU frame time (timestamp queries) on the stats line and in the benchmark.
+- The window stays hidden until the first frame is drawn. Startup is about 0.7-2.3 s, almost all of it the laptop's NVIDIA GPU waking up (0.6-1.7 s) and XAudio2 starting (0.1-0.6 s); shaders compile in 5 ms.
+- Known: on this laptop (locked screen, hybrid GPU) the GPU occasionally stalls ~0.5 s, usually when load jumps. It happens inside the driver, not the engine.
 
 | Scene | Before | After |
 | --- | --- | --- |

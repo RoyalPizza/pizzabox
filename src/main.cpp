@@ -99,6 +99,7 @@ struct DemoStats
     double seconds_until_refresh;
     uint32_t frames_since_refresh;
     double seconds_since_refresh;
+    double worst_frame_seconds;
     char text[STATS_TEXT_LENGTH];
 };
 
@@ -179,8 +180,11 @@ int main()
                            audio_play_sound(&audio, demo_audio.music, true);
     }
 
+    log_info("Ready in %.1f ms", platform_get_seconds(platform) * MILLISECONDS_PER_SECOND);
+
     DemoStats stats = {};
     float step_accumulator = 0.0f;
+    bool window_shown = false;
 
     while (true)
     {
@@ -224,6 +228,13 @@ int main()
 
         float step_blend = step_accumulator / GAME_STEP_SECONDS;
         demo_draw(&renderer, font, game, step_blend, textures, stats);
+
+        // The window stays hidden until the first frame is ready, so it never shows up blank.
+        if (!window_shown)
+        {
+            platform_show_window(&platform);
+            window_shown = true;
+        }
     }
 
     audio_shutdown(&audio);
@@ -314,6 +325,10 @@ static void demo_update_stats(DemoStats* stats, const RendererState& renderer, d
     stats->frames_since_refresh += 1;
     stats->seconds_since_refresh += seconds;
     stats->seconds_until_refresh -= seconds;
+    if (seconds > stats->worst_frame_seconds)
+    {
+        stats->worst_frame_seconds = seconds;
+    }
 
     if (stats->seconds_until_refresh > 0.0)
     {
@@ -322,12 +337,19 @@ static void demo_update_stats(DemoStats* stats, const RendererState& renderer, d
 
     double average_seconds = stats->seconds_since_refresh / (double)stats->frames_since_refresh;
     RendererFrameStats frame = renderer_get_frame_stats(renderer);
-    snprintf(stats->text, sizeof(stats->text), "%.0f FPS  %.2f MS  %u QUADS  %u DRAWS",
-             1.0 / average_seconds, average_seconds * MILLISECONDS_PER_SECOND,
-             frame.quads, frame.draw_calls);
+    RendererGpuTime gpu = renderer_get_gpu_time(renderer);
+    snprintf(stats->text, sizeof(stats->text),
+             "%.0f FPS  %.2f MS  WORST %.2f  GPU %.2f  %u QUADS  %u DRAWS",
+             1.0 / average_seconds,
+             average_seconds * MILLISECONDS_PER_SECOND,
+             stats->worst_frame_seconds * MILLISECONDS_PER_SECOND,
+             gpu.available ? gpu.milliseconds : 0.0,
+             frame.quads,
+             frame.draw_calls);
 
     stats->frames_since_refresh = 0;
     stats->seconds_since_refresh = 0.0;
+    stats->worst_frame_seconds = 0.0;
     stats->seconds_until_refresh = STATS_REFRESH_SECONDS;
 }
 

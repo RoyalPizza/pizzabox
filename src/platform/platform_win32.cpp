@@ -55,7 +55,7 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     HWND window = CreateWindowExW(0,
                                   WIN32_WINDOW_CLASS_NAME,
                                   title,
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                  WS_OVERLAPPEDWINDOW,
                                   CW_USEDEFAULT,
                                   CW_USEDEFAULT,
                                   window_rect.right - window_rect.left,
@@ -83,6 +83,12 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
 
     log_info("Win32 platform initialized");
     return true;
+}
+
+void platform_show_window(PlatformState* platform)
+{
+    // ShowWindow returns whether the window was visible before, not success.
+    ShowWindow((HWND)platform->window_handle, SW_SHOW);
 }
 
 void platform_poll_events(PlatformState* platform)

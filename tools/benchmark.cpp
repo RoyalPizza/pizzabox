@@ -79,6 +79,7 @@ struct BenchmarkResult
     double record_milliseconds;
     double max_milliseconds;
     double max_record_milliseconds;
+    double gpu_milliseconds;
     uint32_t max_frame;
 };
 
@@ -132,6 +133,8 @@ int main()
         return 1;
     }
 
+    platform_show_window(&platform);
+
     Font font = {};
     if (!font_init(&font, &renderer))
     {
@@ -152,15 +155,14 @@ int main()
         }
 
         double frames_per_second = MILLISECONDS_PER_SECOND / result.average_milliseconds;
-        log_output("%-30s avg %6.3f  p99 %6.3f  max %7.3f (frame %3u)  record %6.3f max %7.3f ms  "
+        log_output("%-30s avg %6.3f  p99 %6.3f  max %7.3f  cpu %6.3f  gpu %6.3f ms  "
                    "%7.1f fps  %6u quads %3u draws",
                    benchmark_case.name,
                    result.average_milliseconds,
                    result.percentile_99_milliseconds,
                    result.max_milliseconds,
-                   result.max_frame,
                    result.record_milliseconds,
-                   result.max_record_milliseconds,
+                   result.gpu_milliseconds,
                    frames_per_second,
                    result.renderer_stats.quads,
                    result.renderer_stats.draw_calls);
@@ -275,6 +277,8 @@ static bool benchmark_run_case(PlatformState* platform,
     std::array<double, MAX_MEASURED_FRAMES> frame_milliseconds = {};
     uint32_t measured_frames = 0;
     double record_total = 0.0;
+    double gpu_total = 0.0;
+    uint32_t gpu_samples = 0;
     double max_record = 0.0;
     double warmup_end = platform_get_seconds(*platform) + WARMUP_SECONDS;
     double measure_start = 0.0;
@@ -305,6 +309,13 @@ static bool benchmark_run_case(PlatformState* platform,
         frame_milliseconds[measured_frames] = (frame_end - frame_start) * MILLISECONDS_PER_SECOND;
         double record_milliseconds = (recorded - frame_start) * MILLISECONDS_PER_SECOND;
         record_total += record_milliseconds;
+
+        RendererGpuTime gpu_time = renderer_get_gpu_time(*renderer);
+        if (gpu_time.available)
+        {
+            gpu_total += gpu_time.milliseconds;
+            gpu_samples += 1;
+        }
         if (record_milliseconds > max_record)
         {
             max_record = record_milliseconds;
@@ -342,6 +353,7 @@ static bool benchmark_run_case(PlatformState* platform,
     result->average_milliseconds = total / (double)measured_frames;
     result->record_milliseconds = record_total / (double)measured_frames;
     result->max_record_milliseconds = max_record;
+    result->gpu_milliseconds = gpu_samples > 0 ? gpu_total / (double)gpu_samples : 0.0;
     result->percentile_99_milliseconds = frame_milliseconds[percentile_index];
     return true;
 }

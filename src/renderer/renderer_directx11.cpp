@@ -40,71 +40,74 @@ constexpr DXGI_FORMAT BACK_BUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr float COLOR_CHANNEL_MAX = 255.0f;
 constexpr int ADAPTER_NAME_LENGTH = 128;
+
+// GPU timestamps are read back a few frames later, so each frame in flight has its own queries.
+constexpr uint32_t GPU_TIMER_FRAMES = 4;
+constexpr double MILLISECONDS_PER_SECOND = 1000.0;
 constexpr SIZE_T DEBUG_MESSAGE_MAX_SIZE = 4096;
 constexpr uint32_t WHITE_PIXEL = 0xffffffff;
 constexpr UINT ALL_SAMPLES = 0xffffffff;
 
-constexpr const char* SHADER_SOURCE = R"(
-cbuffer FrameConstants : register(b0)
-{
-    float2 pixels_to_device;
-    float2 unused;
-};
-
-Texture2D textures[8] : register(t0);
-SamplerState point_sampler : register(s0);
-
-struct VsIn
-{
-    float2 position : POSITION;
-    float2 uv : TEXCOORD;
-    float4 color : COLOR;
-    uint texture_slot : TEXTURE_SLOT;
-};
-
-struct PsIn
-{
-    float4 position : SV_POSITION;
-    float2 uv : TEXCOORD;
-    float4 color : COLOR;
-    nointerpolation uint texture_slot : TEXTURE_SLOT;
-};
-
-PsIn vs_main(VsIn input)
-{
-    PsIn output;
-    output.position = float4(input.position.x * pixels_to_device.x - 1.0f,
-                             1.0f - input.position.y * pixels_to_device.y,
-                             0.0f,
-                             1.0f);
-    output.uv = input.uv;
-    output.color = input.color;
-    output.texture_slot = input.texture_slot;
-    return output;
-}
-
-// Shader model 5.0 can't index a texture array with a per-pixel value, so switch over the slots.
-// SampleLevel avoids needing derivatives inside the branch; textures have no mipmaps.
-float4 sample_slot(uint slot, float2 uv)
-{
-    switch (slot)
-    {
-        case 0: return textures[0].SampleLevel(point_sampler, uv, 0);
-        case 1: return textures[1].SampleLevel(point_sampler, uv, 0);
-        case 2: return textures[2].SampleLevel(point_sampler, uv, 0);
-        case 3: return textures[3].SampleLevel(point_sampler, uv, 0);
-        case 4: return textures[4].SampleLevel(point_sampler, uv, 0);
-        case 5: return textures[5].SampleLevel(point_sampler, uv, 0);
-        case 6: return textures[6].SampleLevel(point_sampler, uv, 0);
-        default: return textures[7].SampleLevel(point_sampler, uv, 0);
-    }
-}
-
-float4 ps_main(PsIn input) : SV_TARGET
-{
-    return sample_slot(input.texture_slot, input.uv) * input.color;
-}
-)";
+constexpr const char* SHADER_SOURCE =
+    "cbuffer FrameConstants : register(b0)\n"
+    "{\n"
+    "    float2 pixels_to_device;\n"
+    "    float2 unused;\n"
+    "};\n"
+    "\n"
+    "Texture2D textures[8] : register(t0);\n"
+    "SamplerState point_sampler : register(s0);\n"
+    "\n"
+    "struct VsIn\n"
+    "{\n"
+    "    float2 position : POSITION;\n"
+    "    float2 uv : TEXCOORD;\n"
+    "    float4 color : COLOR;\n"
+    "    uint texture_slot : TEXTURE_SLOT;\n"
+    "};\n"
+    "\n"
+    "struct PsIn\n"
+    "{\n"
+    "    float4 position : SV_POSITION;\n"
+    "    float2 uv : TEXCOORD;\n"
+    "    float4 color : COLOR;\n"
+    "    nointerpolation uint texture_slot : TEXTURE_SLOT;\n"
+    "};\n"
+    "\n"
+    "PsIn vs_main(VsIn input)\n"
+    "{\n"
+    "    PsIn output;\n"
+    "    output.position = float4(input.position.x * pixels_to_device.x - 1.0f,\n"
+    "                             1.0f - input.position.y * pixels_to_device.y,\n"
+    "                             0.0f,\n"
+    "                             1.0f);\n"
+    "    output.uv = input.uv;\n"
+    "    output.color = input.color;\n"
+    "    output.texture_slot = input.texture_slot;\n"
+    "    return output;\n"
+    "}\n"
+    "\n"
+    "// Shader model 5.0 can't index a texture array with a per-pixel value, so switch over\n"
+    "// the slots. SampleLevel avoids derivatives inside the branch; textures have no mips.\n"
+    "float4 sample_slot(uint slot, float2 uv)\n"
+    "{\n"
+    "    switch (slot)\n"
+    "    {\n"
+    "        case 0: return textures[0].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 1: return textures[1].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 2: return textures[2].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 3: return textures[3].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 4: return textures[4].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 5: return textures[5].SampleLevel(point_sampler, uv, 0);\n"
+    "        case 6: return textures[6].SampleLevel(point_sampler, uv, 0);\n"
+    "        default: return textures[7].SampleLevel(point_sampler, uv, 0);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "float4 ps_main(PsIn input) : SV_TARGET\n"
+    "{\n"
+    "    return sample_slot(input.texture_slot, input.uv) * input.color;\n"
+    "}\n";
 
 struct Directx11Vertex
 {
@@ -130,6 +133,14 @@ struct Directx11Texture
     ID3D11ShaderResourceView* view;
     int32_t width;
     int32_t height;
+};
+
+struct Directx11GpuTimer
+{
+    ID3D11Query* disjoint;
+    ID3D11Query* start;
+    ID3D11Query* end;
+    bool pending;
 };
 
 struct Directx11State
@@ -172,6 +183,10 @@ struct Directx11State
 
     RendererFrameStats frame_stats;
     RendererFrameStats last_frame_stats;
+
+    Directx11GpuTimer gpu_timers[GPU_TIMER_FRAMES];
+    uint32_t gpu_timer_frame;
+    RendererGpuTime gpu_time;
 };
 
 constexpr D3D11_INPUT_ELEMENT_DESC INPUT_ELEMENTS[] = {
@@ -206,6 +221,8 @@ static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
 static void directx11_update_frame_constants(Directx11State* directx11);
 static void directx11_log_debug_messages(Directx11State* directx11);
+static bool directx11_create_gpu_timers(Directx11State* directx11);
+static void directx11_read_gpu_timers(Directx11State* directx11);
 static void directx11_bind_pipeline(Directx11State* directx11);
 static uint32_t directx11_texture_slot(Directx11State* directx11, uint32_t texture_value);
 static bool directx11_open_batch(Directx11State* directx11);
@@ -233,7 +250,8 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
                    directx11_create_render_target(directx11) &&
                    directx11_create_shaders(directx11) &&
                    directx11_create_states(directx11) &&
-                   directx11_create_buffers(directx11);
+                   directx11_create_buffers(directx11) &&
+                   directx11_create_gpu_timers(directx11);
 
     if (!created)
     {
@@ -318,6 +336,15 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     if (wait == WAIT_TIMEOUT)
     {
         log_warning("Waited over %lu ms for the swap chain", FRAME_WAIT_TIMEOUT_MILLISECONDS);
+    }
+
+    directx11_read_gpu_timers(directx11);
+
+    Directx11GpuTimer* timer = &directx11->gpu_timers[directx11->gpu_timer_frame];
+    if (!timer->pending)
+    {
+        directx11->context->Begin(timer->disjoint);
+        directx11->context->End(timer->start);
     }
 
     directx11_bind_pipeline(directx11);
@@ -489,6 +516,16 @@ void renderer_end_frame(RendererState* renderer)
 
     directx11_flush(directx11);
 
+    // A timer still waiting for an old result is skipped this frame rather than reused.
+    Directx11GpuTimer* timer = &directx11->gpu_timers[directx11->gpu_timer_frame];
+    if (!timer->pending)
+    {
+        directx11->context->End(timer->end);
+        directx11->context->End(timer->disjoint);
+        timer->pending = true;
+    }
+    directx11->gpu_timer_frame = (directx11->gpu_timer_frame + 1) % GPU_TIMER_FRAMES;
+
     directx11_log_debug_messages(directx11);
 
     directx11->last_frame_stats = directx11->frame_stats;
@@ -514,6 +551,12 @@ RendererFrameStats renderer_get_frame_stats(const RendererState& renderer)
 {
     const Directx11State* directx11 = (const Directx11State*)renderer.backend;
     return directx11->last_frame_stats;
+}
+
+RendererGpuTime renderer_get_gpu_time(const RendererState& renderer)
+{
+    const Directx11State* directx11 = (const Directx11State*)renderer.backend;
+    return directx11->gpu_time;
 }
 
 void renderer_shutdown(RendererState* renderer)
@@ -925,8 +968,9 @@ static void directx11_log_debug_messages(Directx11State* directx11)
             continue;
         }
 
-        // D3D11_MESSAGE is followed by its text, so it is read into a raw, aligned buffer.
-        alignas(D3D11_MESSAGE) uint8_t buffer[DEBUG_MESSAGE_MAX_SIZE];
+        // D3D11_MESSAGE is followed by its text, so it is read into a raw buffer. 8-byte words
+        // keep it aligned for the struct's pointers.
+        uint64_t buffer[DEBUG_MESSAGE_MAX_SIZE / sizeof(uint64_t)];
         D3D11_MESSAGE* message = (D3D11_MESSAGE*)buffer;
         if (FAILED(queue->GetMessage(index, message, &size)))
         {
@@ -953,6 +997,76 @@ static void directx11_log_debug_messages(Directx11State* directx11)
     }
 
     queue->ClearStoredMessages();
+}
+
+static bool directx11_create_gpu_timers(Directx11State* directx11)
+{
+    D3D11_QUERY_DESC disjoint_description = {};
+    disjoint_description.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    D3D11_QUERY_DESC timestamp_description = {};
+    timestamp_description.Query = D3D11_QUERY_TIMESTAMP;
+
+    for (Directx11GpuTimer& timer : directx11->gpu_timers)
+    {
+        HRESULT result = directx11->device->CreateQuery(&disjoint_description, &timer.disjoint);
+        if (SUCCEEDED(result))
+        {
+            result = directx11->device->CreateQuery(&timestamp_description, &timer.start);
+        }
+
+        if (SUCCEEDED(result))
+        {
+            result = directx11->device->CreateQuery(&timestamp_description, &timer.end);
+        }
+
+        if (!directx11_check_result(directx11, result, "Creating GPU timer queries"))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Reads every finished GPU timer without waiting; the newest result becomes gpu_time.
+static void directx11_read_gpu_timers(Directx11State* directx11)
+{
+    ID3D11DeviceContext* context = directx11->context;
+
+    for (uint32_t offset = 1; offset <= GPU_TIMER_FRAMES; ++offset)
+    {
+        // Oldest first, so the newest finished frame is read last.
+        uint32_t index = (directx11->gpu_timer_frame + offset) % GPU_TIMER_FRAMES;
+        Directx11GpuTimer* timer = &directx11->gpu_timers[index];
+        if (!timer->pending)
+        {
+            continue;
+        }
+
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
+        UINT64 start = 0;
+        UINT64 end = 0;
+        UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+
+        if (context->GetData(timer->disjoint, &disjoint, sizeof(disjoint), flags) != S_OK ||
+            context->GetData(timer->start, &start, sizeof(start), flags) != S_OK ||
+            context->GetData(timer->end, &end, sizeof(end), flags) != S_OK)
+        {
+            continue;
+        }
+
+        timer->pending = false;
+
+        // A disjoint frame (the GPU clock changed mid-frame) has meaningless timestamps.
+        if (disjoint.Disjoint || disjoint.Frequency == 0 || end < start)
+        {
+            continue;
+        }
+
+        double seconds = (double)(end - start) / (double)disjoint.Frequency;
+        directx11->gpu_time.available = true;
+        directx11->gpu_time.milliseconds = seconds * MILLISECONDS_PER_SECOND;
+    }
 }
 
 // The context is only used by this renderer, so the whole pipeline is bound once per frame and
@@ -1162,6 +1276,14 @@ static void directx11_release_all(Directx11State* directx11)
 
     directx11_log_debug_messages(directx11);
     directx11_release((IUnknown**)&directx11->info_queue);
+
+    for (Directx11GpuTimer& timer : directx11->gpu_timers)
+    {
+        directx11_release((IUnknown**)&timer.end);
+        directx11_release((IUnknown**)&timer.start);
+        directx11_release((IUnknown**)&timer.disjoint);
+    }
+
     directx11_release((IUnknown**)&directx11->constant_buffer);
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);

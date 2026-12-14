@@ -64,6 +64,14 @@ struct RendererFrameStats
     uint32_t draw_calls;
 };
 
+// GPU time for a recent frame. GPU timings arrive a few frames late; available is false until
+// the first one does, or if the GPU can't measure.
+struct RendererGpuTime
+{
+    bool available;
+    double milliseconds;
+};
+
 // Creates the device, swap chain and pipeline for the window. Returns false on failure.
 bool renderer_init(RendererState* renderer, const RendererDescription& description);
 
@@ -104,6 +112,9 @@ void renderer_end_frame(RendererState* renderer);
 
 // Returns the counts for the last finished frame.
 RendererFrameStats renderer_get_frame_stats(const RendererState& renderer);
+
+// Returns how long the GPU took to draw the most recent frame it has finished measuring.
+RendererGpuTime renderer_get_gpu_time(const RendererState& renderer);
 
 // Releases everything the renderer created.
 void renderer_shutdown(RendererState* renderer);

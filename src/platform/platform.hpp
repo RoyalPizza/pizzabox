@@ -24,8 +24,12 @@ struct PlatformState
     int64_t last_counter;
 };
 
-// Opens the window and starts the timers. Returns false if the window can't be created.
+// Creates the window, hidden, and starts the timers. Returns false if the window can't be
+// created. Call platform_show_window once there is something to show.
 bool platform_init(PlatformState* platform, const PlatformDescription& description);
+
+// Shows the window.
+void platform_show_window(PlatformState* platform);
 
 // Handles all pending window messages.
 void platform_poll_events(PlatformState* platform);
