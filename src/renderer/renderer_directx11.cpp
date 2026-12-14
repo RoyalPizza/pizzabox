@@ -38,6 +38,11 @@ static_assert(DIRECTX11_MAX_TEXTURES < HANDLE_SLOT_MASK, "texture slots must fit
 static_assert(DIRECTX11_MAX_SHADERS < HANDLE_SLOT_MASK, "shader slots must fit the handle");
 // The shader header declares textures[8] and switches over 8 slots; change both together.
 constexpr uint32_t BATCH_TEXTURE_SLOTS = 8;
+
+// Extra shader textures sit right after the batch's textures (registers t8 to t11), and their
+// smooth bits right after the batch's in smooth_slot_mask.
+constexpr uint32_t SHADER_TEXTURE_FIRST_SLOT = BATCH_TEXTURE_SLOTS;
+constexpr uint32_t ALL_TEXTURE_SLOTS = BATCH_TEXTURE_SLOTS + RENDERER_SHADER_TEXTURE_COUNT;
 constexpr uint32_t VERTICES_PER_QUAD = 4;
 constexpr uint32_t INDICES_PER_QUAD = 6;
 
@@ -242,6 +247,7 @@ struct Directx11State
     // The shader and parameters for quads recorded from now on. Changing either flushes.
     RendererShaderHandle batch_shader;
     RendererShaderParameters batch_parameters;
+    RendererTextureHandle batch_shader_textures[RENDERER_SHADER_TEXTURE_COUNT];
     RendererShaderParameters uploaded_parameters;
     bool parameters_uploaded;
     Directx11View batch_view;
@@ -500,6 +506,7 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 
     directx11->batch_shader = {};
     directx11->batch_parameters = {};
+    memset(directx11->batch_shader_textures, 0, sizeof(directx11->batch_shader_textures));
     directx11->batch_view = directx11_screen_view(directx11->game_width, directx11->game_height);
     directx11->batch_blend_mode = RendererBlendMode::ALPHA;
     directx11->batch_scissor_enabled = false;
@@ -914,6 +921,27 @@ void renderer_set_shader_parameters(RendererState* renderer,
     directx11->batch_parameters = parameters;
 }
 
+void renderer_set_shader_textures(RendererState* renderer,
+                                  const RendererTextureHandle* textures,
+                                  uint32_t count)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    RendererTextureHandle next[RENDERER_SHADER_TEXTURE_COUNT] = {};
+    for (uint32_t index = 0; index < count && index < RENDERER_SHADER_TEXTURE_COUNT; ++index)
+    {
+        next[index] = textures[index];
+    }
+
+    if (memcmp(next, directx11->batch_shader_textures, sizeof(next)) == 0)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    memcpy(directx11->batch_shader_textures, next, sizeof(next));
+}
+
 void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
@@ -1011,6 +1039,16 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
     if (texture.value == directx11->current_target.value)
     {
         renderer_set_render_target(renderer, RendererTextureHandle{});
+    }
+
+    // Quads recorded with it as a shader texture are drawn first; later ones go without it.
+    for (RendererTextureHandle& shader_texture : directx11->batch_shader_textures)
+    {
+        if (shader_texture.value == texture.value)
+        {
+            directx11_flush(directx11);
+            shader_texture = {};
+        }
     }
 
     // The open batch may still draw with it.
@@ -1876,6 +1914,7 @@ static void directx11_draw_game_to_window(Directx11State* directx11)
 
     directx11->batch_shader = {};
     directx11->batch_parameters = {};
+    memset(directx11->batch_shader_textures, 0, sizeof(directx11->batch_shader_textures));
     directx11->batch_view = directx11_screen_view(directx11->width, directx11->height);
     directx11->batch_blend_mode = RendererBlendMode::ALPHA;
     directx11->batch_scissor_enabled = false;
@@ -2043,8 +2082,8 @@ static void directx11_bind_pipeline(Directx11State* directx11,
     context->RSSetState(directx11->rasterizer_state);
     context->RSSetViewports(1, &viewport);
     // The game texture is drawn from and drawn into in turn; unbind it as an input first.
-    ID3D11ShaderResourceView* no_views[BATCH_TEXTURE_SLOTS] = {};
-    context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, no_views);
+    ID3D11ShaderResourceView* no_views[ALL_TEXTURE_SLOTS] = {};
+    context->PSSetShaderResources(0, ALL_TEXTURE_SLOTS, no_views);
     context->OMSetRenderTargets(1, &target, nullptr);
 }
 
@@ -2205,6 +2244,34 @@ static void directx11_flush(Directx11State* directx11)
             smooth_slot_mask |= 1u << slot;
         }
     }
+    // The shader's extra textures; one being drawn into can't be read, so it is left out.
+    ID3D11ShaderResourceView* shader_views[RENDERER_SHADER_TEXTURE_COUNT] = {};
+    for (uint32_t index = 0; index < RENDERER_SHADER_TEXTURE_COUNT; ++index)
+    {
+        RendererTextureHandle texture = directx11->batch_shader_textures[index];
+        const Directx11Texture* entry = directx11_find_texture(directx11, texture);
+        if (!entry)
+        {
+            continue;
+        }
+
+        if (texture.value == directx11->current_target.value)
+        {
+            if (!directx11->warned_self_draw)
+            {
+                log_warning("A shader texture is the render target being drawn into; skipped");
+                directx11->warned_self_draw = true;
+            }
+            continue;
+        }
+
+        shader_views[index] = entry->view;
+        if (entry->smooth)
+        {
+            smooth_slot_mask |= 1u << (SHADER_TEXTURE_FIRST_SLOT + index);
+        }
+    }
+
     directx11->batch_view.smooth_slot_mask = smooth_slot_mask;
 
     // Drawing with another batch's view or parameters would be wrong; drop the batch instead.
@@ -2238,6 +2305,8 @@ static void directx11_flush(Directx11State* directx11)
         directx11->context->RSSetState(directx11->rasterizer_state);
     }
     directx11->context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, views);
+    directx11->context->PSSetShaderResources(SHADER_TEXTURE_FIRST_SLOT,
+                                             RENDERER_SHADER_TEXTURE_COUNT, shader_views);
     directx11->context->DrawIndexed(quad_count * INDICES_PER_QUAD, 0, (INT)first_vertex);
 
     directx11->vertex_ring_quad_offset += quad_count;

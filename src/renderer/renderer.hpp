@@ -74,6 +74,9 @@ struct RendererShaderHandle
 // time in parameters[0].x for an animated effect.
 constexpr uint32_t RENDERER_SHADER_PARAMETER_COUNT = 16;
 
+// How many extra textures a shader can read (see renderer_set_shader_textures).
+constexpr uint32_t RENDERER_SHADER_TEXTURE_COUNT = 4;
+
 struct RendererShaderParameters
 {
     float values[RENDERER_SHADER_PARAMETER_COUNT];
@@ -267,6 +270,14 @@ void renderer_set_shader(RendererState* renderer, RendererShaderHandle shader);
 // Sets the parameters for draws after this. Every frame starts with all zeros.
 void renderer_set_shader_parameters(RendererState* renderer,
                                     const RendererShaderParameters& parameters);
+
+// Sets the extra textures custom shaders read as sample_shader_texture(0 to 3, uv): a mask, a
+// palette, noise, a light map (render targets work too, but not the one being drawn into).
+// textures holds count handles, count at most RENDERER_SHADER_TEXTURE_COUNT; the rest are
+// cleared. A change starts a new draw. Every frame starts with none.
+void renderer_set_shader_textures(RendererState* renderer,
+                                  const RendererTextureHandle* textures,
+                                  uint32_t count);
 
 // Draws a sprite: flipped, rotated and tinted as it says. Ignores invalid texture handles.
 void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite);

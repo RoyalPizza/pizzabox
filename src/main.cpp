@@ -53,15 +53,30 @@ constexpr RendererColor DEMO_GLOW_COLOR = { 1.0f, 0.6f, 0.2f };
 constexpr float DEMO_GLOW_SPEED = 2.0f;
 constexpr float DEMO_GLOW_MAX_ALPHA = 0.35f;
 
-// A minimap in the top-right corner: the whole 640x360 world at a quarter size, drawn into a
-// render target each frame, with a box showing the main camera's view.
-constexpr RendererRect MINIMAP_RECT = { 474.0f, 6.0f, 160.0f, 90.0f };
-constexpr RendererCamera MINIMAP_CAMERA = { 320.0f, 180.0f, 0.25f };
+// A round minimap in the top-right corner: the whole 640x360 world shrunk into a render target
+// each frame, with a box for the main camera's view, then cut to a circle by a mask texture and
+// the round_mask shader.
+constexpr RendererRect MINIMAP_RECT = { 538.0f, 6.0f, 96.0f, 96.0f };
+constexpr RendererCamera MINIMAP_CAMERA = { 320.0f, 180.0f, 0.15f };
 constexpr RendererColor MINIMAP_BACKGROUND = { 0.02f, 0.03f, 0.05f, 1.0f };
 constexpr float MINIMAP_BORDER = 2.0f;
 constexpr RendererColor MINIMAP_BORDER_COLOR = { 0.5f, 0.55f, 0.65f };
 constexpr float MINIMAP_VIEW_LINE = 1.0f;
 constexpr RendererColor MINIMAP_VIEW_COLOR = { 1.0f, 0.9f, 0.2f };
+constexpr const char* MINIMAP_SHADER_PATH = "resources/shaders/round_mask.cso";
+constexpr int32_t MINIMAP_MASK_SIZE = 64;
+constexpr float MINIMAP_MASK_SOFT_EDGE = 1.5f;
+constexpr float CHANNEL_SCALE = 255.0f;
+constexpr float PIXEL_CENTER = 0.5f;
+constexpr uint32_t WHITE_RGB = 0x00ffffff;
+constexpr uint32_t ALPHA_SHIFT = 24;
+
+struct DemoMinimap
+{
+    RendererTextureHandle target;
+    RendererTextureHandle mask;
+    RendererShaderHandle shader;
+};
 
 // A screen-space panel in the bottom-right corner whose lines scroll up through a scissor.
 constexpr RendererRect DEMO_PANEL_RECT = { 456.0f, 248.0f, 176.0f, 104.0f };
@@ -182,7 +197,7 @@ static void demo_draw(RendererState* renderer,
                       RendererShaderHandle shimmer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
-                      RendererTextureHandle minimap,
+                      const DemoMinimap& minimap,
                       const DemoStats& stats);
 static void demo_draw_world(RendererState* renderer,
                             const Font& font,
@@ -190,9 +205,9 @@ static void demo_draw_world(RendererState* renderer,
                             float step_blend,
                             const RendererTextureHandle* textures,
                             RendererShaderHandle shimmer);
-static void demo_draw_minimap(RendererState* renderer,
-                              RendererTextureHandle minimap,
-                              const RendererCamera& camera);
+static RendererTextureHandle demo_create_circle_mask(RendererState* renderer);
+static void demo_draw_minimap_view(RendererState* renderer, const RendererCamera& camera);
+static void demo_draw_minimap(RendererState* renderer, const DemoMinimap& minimap);
 
 int main()
 {
@@ -256,10 +271,12 @@ int main()
     // Without the shader the block is drawn plain.
     RendererShaderHandle shimmer = resource_manager_load_shader(&resources, DEMO_SHADER_PATH);
 
-    // Without the render target there is no minimap.
-    RendererTextureHandle minimap = renderer_create_render_target(&renderer,
-                                                                  (int32_t)MINIMAP_RECT.width,
-                                                                  (int32_t)MINIMAP_RECT.height);
+    // Without the render target there is no minimap; without the mask or shader it is square.
+    DemoMinimap minimap = {};
+    minimap.target = renderer_create_render_target(&renderer, (int32_t)MINIMAP_RECT.width,
+                                                   (int32_t)MINIMAP_RECT.height);
+    minimap.mask = demo_create_circle_mask(&renderer);
+    minimap.shader = resource_manager_load_shader(&resources, MINIMAP_SHADER_PATH);
 
     AudioManager audio = {};
     DemoAudio demo_audio = {};
@@ -526,18 +543,19 @@ static void demo_draw(RendererState* renderer,
                       RendererShaderHandle shimmer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
-                      RendererTextureHandle minimap,
+                      const DemoMinimap& minimap,
                       const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
 
     // The minimap: the whole world at a quarter size, drawn into its own texture first.
-    if (minimap.value != 0)
+    if (minimap.target.value != 0)
     {
-        renderer_set_render_target(renderer, minimap);
+        renderer_set_render_target(renderer, minimap.target);
         renderer_clear(renderer, MINIMAP_BACKGROUND);
         renderer_set_camera(renderer, MINIMAP_CAMERA);
         demo_draw_world(renderer, font, game, step_blend, textures, shimmer);
+        demo_draw_minimap_view(renderer, camera);
         renderer_set_render_target(renderer, RendererTextureHandle{});
     }
 
@@ -554,9 +572,9 @@ static void demo_draw(RendererState* renderer,
     // The stats line, the panel and the minimap stay put while the camera moves.
     renderer_set_screen_space(renderer);
     demo_draw_panel(renderer, font, game.elapsed_seconds);
-    if (minimap.value != 0)
+    if (minimap.target.value != 0)
     {
-        demo_draw_minimap(renderer, minimap, camera);
+        demo_draw_minimap(renderer, minimap);
     }
     font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
 
@@ -637,45 +655,71 @@ static void demo_draw_world(RendererState* renderer,
     }
 }
 
-// Draws the minimap in its frame, with a box where the main camera is looking.
-static void demo_draw_minimap(RendererState* renderer,
-                              RendererTextureHandle minimap,
-                              const RendererCamera& camera)
+// A soft-edged white circle filling the texture, for the round_mask shader. SMOOTH, so the edge
+// stays soft when drawn bigger.
+static RendererTextureHandle demo_create_circle_mask(RendererState* renderer)
 {
-    RendererRect frame = MINIMAP_RECT;
-    frame.x -= MINIMAP_BORDER;
-    frame.y -= MINIMAP_BORDER;
-    frame.width += 2.0f * MINIMAP_BORDER;
-    frame.height += 2.0f * MINIMAP_BORDER;
-    renderer_draw_rect(renderer, frame, MINIMAP_BORDER_COLOR);
+    uint32_t pixels[MINIMAP_MASK_SIZE * MINIMAP_MASK_SIZE];
+    float center = (float)MINIMAP_MASK_SIZE / 2.0f;
 
-    // The target was cleared opaque, but PREMULTIPLIED_ALPHA is right for any render target.
-    renderer_set_blend_mode(renderer, RendererBlendMode::PREMULTIPLIED_ALPHA);
-    renderer_draw_texture(renderer, minimap, MINIMAP_RECT);
-    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
+    for (int32_t y = 0; y < MINIMAP_MASK_SIZE; ++y)
+    {
+        for (int32_t x = 0; x < MINIMAP_MASK_SIZE; ++x)
+        {
+            float dx = (float)x + PIXEL_CENTER - center;
+            float dy = (float)y + PIXEL_CENTER - center;
+            float inside = (center - sqrtf(dx * dx + dy * dy)) / MINIMAP_MASK_SOFT_EDGE;
+            float alpha = fminf(fmaxf(inside, 0.0f), 1.0f);
+            uint32_t alpha_byte = (uint32_t)(alpha * CHANNEL_SCALE + PIXEL_CENTER);
+            pixels[y * MINIMAP_MASK_SIZE + x] = WHITE_RGB | (alpha_byte << ALPHA_SHIFT);
+        }
+    }
 
-    // The main view, mapped from world pixels into the minimap, cut to the minimap's edges.
+    RendererTextureDescription description = {};
+    description.width = MINIMAP_MASK_SIZE;
+    description.height = MINIMAP_MASK_SIZE;
+    description.rgba_pixels = pixels;
+    description.filter = RendererTextureFilter::SMOOTH;
+    return renderer_create_texture(renderer, description);
+}
+
+// Draws the main camera's view as a box, in world pixels, inside the minimap's render target.
+static void demo_draw_minimap_view(RendererState* renderer, const RendererCamera& camera)
+{
     int32_t game_width = 0;
     int32_t game_height = 0;
     renderer_get_game_size(*renderer, &game_width, &game_height);
     RendererRect view = camera_get_view(camera, game_width, game_height);
-    RendererPoint corner = camera_world_to_game(MINIMAP_CAMERA, (int32_t)MINIMAP_RECT.width,
-                                                (int32_t)MINIMAP_RECT.height,
-                                                RendererPoint{ view.x, view.y });
-    float left = MINIMAP_RECT.x + corner.x;
-    float top = MINIMAP_RECT.y + corner.y;
-    float width = view.width * MINIMAP_CAMERA.zoom;
-    float height = view.height * MINIMAP_CAMERA.zoom;
-    float line = MINIMAP_VIEW_LINE;
 
-    renderer_set_scissor(renderer, MINIMAP_RECT);
-    renderer_draw_rect(renderer, RendererRect{ left, top, width, line }, MINIMAP_VIEW_COLOR);
-    renderer_draw_rect(renderer, RendererRect{ left, top + height - line, width, line },
+    // One minimap pixel thick, whatever the minimap's zoom.
+    float line = MINIMAP_VIEW_LINE / MINIMAP_CAMERA.zoom;
+    float right = view.x + view.width - line;
+    float bottom = view.y + view.height - line;
+    renderer_draw_rect(renderer, RendererRect{ view.x, view.y, view.width, line },
                        MINIMAP_VIEW_COLOR);
-    renderer_draw_rect(renderer, RendererRect{ left, top, line, height }, MINIMAP_VIEW_COLOR);
-    renderer_draw_rect(renderer, RendererRect{ left + width - line, top, line, height },
+    renderer_draw_rect(renderer, RendererRect{ view.x, bottom, view.width, line },
                        MINIMAP_VIEW_COLOR);
-    renderer_clear_scissor(renderer);
+    renderer_draw_rect(renderer, RendererRect{ view.x, view.y, line, view.height },
+                       MINIMAP_VIEW_COLOR);
+    renderer_draw_rect(renderer, RendererRect{ right, view.y, line, view.height },
+                       MINIMAP_VIEW_COLOR);
+}
+
+// Draws the minimap cut to a circle, on a slightly bigger circle as its border.
+static void demo_draw_minimap(RendererState* renderer, const DemoMinimap& minimap)
+{
+    RendererRect border = MINIMAP_RECT;
+    border.x -= MINIMAP_BORDER;
+    border.y -= MINIMAP_BORDER;
+    border.width += 2.0f * MINIMAP_BORDER;
+    border.height += 2.0f * MINIMAP_BORDER;
+
+    renderer_set_shader(renderer, minimap.shader);
+    renderer_set_shader_textures(renderer, &minimap.mask, 1);
+    renderer_draw_rect(renderer, border, MINIMAP_BORDER_COLOR);
+    renderer_draw_texture(renderer, minimap.target, MINIMAP_RECT);
+    renderer_set_shader_textures(renderer, nullptr, 0);
+    renderer_set_shader(renderer, RendererShaderHandle{});
 }
 
 // The list is drawn twice, one copy below the other, so it scrolls without a gap; the scissor

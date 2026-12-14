@@ -81,12 +81,18 @@ constexpr int32_t TARGET_SIZE = 32;
 // Every shader the game ships must load. build.bat compiles them; a compile error stops the build.
 constexpr const char* SHIPPED_SHADERS[] = {
     "resources/shaders/shimmer.cso",
+    "resources/shaders/round_mask.cso",
 };
 
 // The test shaders' sources are in tools/test-shaders; build.bat compiles them here.
 constexpr const char* RED_SHADER = "obj/test-shaders/red.cso";
 constexpr const char* PARAMETER_SHADER = "obj/test-shaders/parameter.cso";
 constexpr const char* SWIZZLE_SHADER = "obj/test-shaders/swizzle.cso";
+constexpr const char* MASK_SHADER = "obj/test-shaders/mask.cso";
+constexpr const char* SHADER_TEXTURE_SHADER = "obj/test-shaders/shader_texture.cso";
+
+// The mask: white on the left keeps, black on the right cuts.
+constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
 // Not shader bytecode: the renderer must refuse it.
 constexpr uint8_t GARBAGE_BYTECODE[] = {
@@ -128,6 +134,7 @@ static void test_blend_modes(TestRun* run, RendererState* renderer);
 static void test_scissor(TestRun* run, RendererState* renderer);
 static void test_render_targets(TestRun* run, RendererState* renderer);
 static void test_smooth_textures(TestRun* run, RendererState* renderer);
+static void test_shader_textures(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run, RendererState* renderer, const PlatformState& platform);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
@@ -174,6 +181,7 @@ int main()
     test_scissor(&run, &renderer);
     test_render_targets(&run, &renderer);
     test_smooth_textures(&run, &renderer);
+    test_shader_textures(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
@@ -1228,4 +1236,117 @@ static void test_fit_scaling(TestRun* run, RendererState* renderer, const Platfo
     renderer_draw_rect(renderer, RendererRect{ 0, 0, 8, 8 }, RendererColor{ 1, 0, 0 });
     renderer_end_frame(renderer);
     test_check(run, !renderer_is_device_lost(*renderer), "FIT frames draw and present");
+}
+
+static void test_shader_textures(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor blue = { 0, 0, CHANNEL_MAX };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+
+    RendererShaderHandle mask_shader = test_create_shader(renderer, MASK_SHADER);
+    RendererShaderHandle show_shader = test_create_shader(renderer, SHADER_TEXTURE_SHADER);
+    RendererTextureDescription mask_description = { 2, 1, WHITE_BLACK_PIXELS };
+    RendererTextureHandle mask = renderer_create_texture(renderer, mask_description);
+    test_check(run, mask_shader.value != 0 && show_shader.value != 0 && mask.value != 0,
+               "shader texture test assets load");
+
+    // A red rect two squares wide, cut by the mask: the left square stays, the right is cut.
+    RendererRect two_squares = { 0, 0, 2 * SQUARE_SIZE, SQUARE_SIZE };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 1 });
+    renderer_set_shader(renderer, mask_shader);
+    renderer_set_shader_textures(renderer, &mask, 1);
+    renderer_draw_rect(renderer, two_squares, RendererColor{ 1, 0, 0 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, blue),
+               "a shader can mask with a shader texture");
+
+    // Shader texture 1, SMOOTH red beside see-through white, shown directly: a fringe-free fade.
+    RendererTextureDescription edge_description = { 2, 1, RED_CLEAR_PIXELS };
+    edge_description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle edge = renderer_create_texture(renderer, edge_description);
+    RendererTextureHandle second_only[] = { RendererTextureHandle{}, edge };
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_shader(renderer, show_shader);
+    renderer_set_shader_textures(renderer, second_only, 2);
+    renderer_draw_rect(renderer, RendererRect{ 0, 0, (float)WINDOW_SIZE, SQUARE_SIZE },
+                       RendererColor{ 1, 1, 1 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    int32_t middle = WINDOW_SIZE / 2;
+    const uint8_t* fade = pixels.data() + (SQUARE_CENTER * WINDOW_SIZE + middle) *
+                                              RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && test_pixel_is(pixels.data(), 0, SQUARE_CENTER, red) &&
+                        fade[0] > MIDDLE_LOW && fade[1] < FRINGE_LIMIT && fade[2] < FRINGE_LIMIT,
+               "a SMOOTH shader texture reads back as straight alpha without a fringe");
+
+    // A render target as a shader texture (a light map, say): drawn green, then shown.
+    RendererTextureHandle light = renderer_create_render_target(renderer, TARGET_SIZE,
+                                                                TARGET_SIZE);
+    RendererTextureHandle light_second[] = { RendererTextureHandle{}, light };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, light);
+    renderer_clear(renderer, RendererColor{ 0, 1, 0 });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_set_shader(renderer, show_shader);
+    renderer_set_shader_textures(renderer, light_second, 2);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, green),
+               "a render target works as a shader texture");
+
+    // The same textures again don't split the batch; different ones do.
+    RendererRect small = { 0, 0, 1, 1 };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_shader(renderer, mask_shader);
+    renderer_set_shader_textures(renderer, &mask, 1);
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_set_shader_textures(renderer, &mask, 1);
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_set_shader_textures(renderer, &edge, 1);
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 3 && stats.draw_calls == 2,
+               "a shader texture change starts a new draw, the same textures don't");
+
+    // A frame starts with no shader textures: the mask shader then cuts everything.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 1 });
+    renderer_set_shader(renderer, mask_shader);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, blue),
+               "a frame starts with no shader textures");
+
+    // Destroying a shader texture in use draws what was recorded with it first.
+    RendererTextureHandle doomed = renderer_create_texture(renderer, mask_description);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 1 });
+    renderer_set_shader(renderer, mask_shader);
+    renderer_set_shader_textures(renderer, &doomed, 1);
+    renderer_draw_rect(renderer, two_squares, RendererColor{ 1, 0, 0 });
+    renderer_destroy_texture(renderer, doomed);
+    renderer_draw_rect(renderer, test_square(0, 1), RendererColor{ 1, 0, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 0, 1, blue),
+               "destroying a shader texture in use draws earlier quads with it first");
+
+    // The render target being drawn into can't also be read; it is left out with a warning.
+    log_info("The next warning is expected: the test reads the target it draws into");
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, light);
+    renderer_set_shader(renderer, show_shader);
+    renderer_set_shader_textures(renderer, light_second, 2);
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
+    test_check(run, !renderer_is_device_lost(*renderer),
+               "reading the target being drawn into is skipped safely");
+
+    renderer_destroy_texture(renderer, light);
+    renderer_destroy_texture(renderer, edge);
+    renderer_destroy_texture(renderer, mask);
+    renderer_destroy_shader(renderer, show_shader);
+    renderer_destroy_shader(renderer, mask_shader);
 }

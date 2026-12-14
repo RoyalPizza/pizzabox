@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 15: Shader Textures (Masks)
+**Status:** Done.
+
+- `renderer_set_shader_textures(textures, count)`: up to 4 extra textures (t8-t11) custom shaders read with `sample_shader_texture(index, uv)`, which handles PIXEL and SMOOTH like `sample_slot`. Changing them starts a new batch; every frame starts with none. Destroying one in use flushes first; the render target being drawn into is left out with a warning.
+- Masks are now a shader: `resources/shaders/round_mask.hlsl` cuts a quad to a mask texture's alpha. The demo's minimap is round.
+- Tests: masking, a SMOOTH shader texture at index 1, a render target as a shader texture, batching, per-frame reset, destroy while in use, reading the current target (119 checks).
+
 ## Goal 14: HD Art Support (Opt-In)
 **Status:** Done. Pixel art is unchanged by default.
 

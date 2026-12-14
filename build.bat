@@ -64,6 +64,6 @@ set TEXTURES=resources/textures/block_red.ppm
 set TEXTURES=%TEXTURES% resources/textures/block_green.ppm
 set TEXTURES=%TEXTURES% resources/textures/block_blue.ppm
 set AUDIO=resources/audio/music_loop.wav resources/audio/sfx_a.wav resources/audio/sfx_b.wav
-set SHADERS=resources/shaders/shimmer.cso
+set SHADERS=resources/shaders/shimmer.cso resources/shaders/round_mask.cso
 bin\pack_resources.exe data.pak %TEXTURES% %AUDIO% %SHADERS%
 if errorlevel 1 exit /b 1
