@@ -247,7 +247,10 @@ percentile frame time in ms; it was within a few tenths across default, 4x MSAA,
 | Game-like frame (82 x 47 tiles, 1000 sprites, minimap, shapes, text, camera) | 0.47-0.85 |
 
 CPU cost per quad: ~5 ns plain, ~20 ns rotated (sin/cos). Against Godot 4.7.2 on the same
-scenes (`python tools/compare_godot.py`): 13-18x faster at 10k sprites, 29-59x at 100k.
+scenes (`python tools/compare_godot.py`, 2026-12-14, screen on): against Godot's fastest path
+(MultiMesh) 5.5-5.7x faster at 10k sprites or rects and 19-20x at 100k; against its other paths
+7-40x, up to 137x. The 10k gap is smaller than earlier runs showed because presenting to a live
+screen puts a ~0.5 ms floor under every frame (see below).
 
 Rules that keep it fast (each was a real bug or regression):
 

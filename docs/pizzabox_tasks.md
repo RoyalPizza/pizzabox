@@ -120,6 +120,9 @@
   last commit measured the same, so it isn't this change (see `docs/renderer.md`, Performance).
 - Checked: Debug and Release (Release run 3 times), 200 chaos seeds in Debug, the suite under
   AddressSanitizer.
+- Godot comparison rerun with the screen on: still 5.5-5.7x faster than Godot's fastest path
+  (MultiMesh) at 10k sprites or rects, 19-20x at 100k (the Goal 8 table was measured without the
+  present floor).
 
 ## Goal 24: Overnight Testing Of Platform, Renderer And What They Use
 **Status:** Done (2026-12-14, overnight). 153 checks at the start of Goal 23, 369 now.
