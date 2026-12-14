@@ -5,7 +5,10 @@
 // Each OS implements these functions in its own file (platform_win32.cpp).
 // The build script picks which file to compile.
 
-// Keyboard keys the platform reports. Game code turns these into actions.
+// Keyboard keys, by physical position: each is named after the key in that spot on a US
+// keyboard, whatever the player's layout. W is the key above S, so WASD movement works on French
+// (ZQSD) and other layouts too. To show a key to the player, use platform_get_key_name, which
+// gives the name in their layout. Game code turns keys into actions (input/input.hpp).
 enum class PlatformKey
 {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
@@ -13,20 +16,42 @@ enum class PlatformKey
     NUMBER_5, NUMBER_6, NUMBER_7, NUMBER_8, NUMBER_9,
     SPACE, ENTER, ESCAPE, TAB, BACKSPACE,
     LEFT, RIGHT, UP, DOWN,
-    SHIFT, CONTROL, ALT,
+    // DELETE_KEY, not DELETE: windows.h defines DELETE as a macro.
+    INSERT, DELETE_KEY, HOME, END, PAGE_UP, PAGE_DOWN,
+    GRAVE, MINUS, EQUALS, LEFT_BRACKET, RIGHT_BRACKET, BACKSLASH,
+    SEMICOLON, APOSTROPHE, COMMA, PERIOD, SLASH,
+    // The extra key beside left Shift on European (ISO) keyboards.
+    INTERNATIONAL_BACKSLASH,
+    CAPS_LOCK, SCROLL_LOCK, NUM_LOCK,
+    // Windows only reports Print Screen being let go, never held: it never reads as down.
+    PRINT_SCREEN,
+    PAUSE, MENU,
+    LEFT_SHIFT, RIGHT_SHIFT, LEFT_CONTROL, RIGHT_CONTROL, LEFT_ALT, RIGHT_ALT,
+    // The Windows keys.
+    LEFT_SUPER, RIGHT_SUPER,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24,
+    NUMPAD_0, NUMPAD_1, NUMPAD_2, NUMPAD_3, NUMPAD_4,
+    NUMPAD_5, NUMPAD_6, NUMPAD_7, NUMPAD_8, NUMPAD_9,
+    NUMPAD_DECIMAL, NUMPAD_DIVIDE, NUMPAD_MULTIPLY, NUMPAD_SUBTRACT, NUMPAD_ADD, NUMPAD_ENTER,
 };
 
-constexpr uint32_t PLATFORM_KEY_COUNT = (uint32_t)PlatformKey::F12 + 1;
+constexpr uint32_t PLATFORM_KEY_COUNT = (uint32_t)PlatformKey::NUMPAD_ENTER + 1;
+
+// The longest key name platform_get_key_name writes, in bytes, with the terminating zero.
+constexpr uint32_t PLATFORM_KEY_NAME_CAPACITY = 64;
 
 enum class PlatformMouseButton
 {
     LEFT,
     RIGHT,
     MIDDLE,
+    // The side buttons many mice have (browsers use them for back and forward).
+    BACK,
+    FORWARD,
 };
 
-constexpr uint32_t PLATFORM_MOUSE_BUTTON_COUNT = (uint32_t)PlatformMouseButton::MIDDLE + 1;
+constexpr uint32_t PLATFORM_MOUSE_BUTTON_COUNT = (uint32_t)PlatformMouseButton::FORWARD + 1;
 
 // Raw input state, updated by platform_poll_events. Everything is "is it down right now";
 // pressed and released are worked out by the game from the previous step's state.
@@ -77,6 +102,12 @@ void platform_wait_for_events(PlatformState* platform);
 
 // Returns whether key is held down.
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key);
+
+// Writes the key's name in the player's keyboard layout (e.g. "Q" for PlatformKey::A on a
+// French keyboard) as UTF-8 into name, which holds capacity bytes (PLATFORM_KEY_NAME_CAPACITY is
+// always enough). For rebinding menus and on-screen prompts. Returns false if Windows has no name
+// for the key; name is then empty.
+bool platform_get_key_name(PlatformKey key, char* name, uint32_t capacity);
 
 // Returns whether button is held down.
 bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseButton button);

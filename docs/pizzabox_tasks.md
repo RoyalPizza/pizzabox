@@ -157,9 +157,15 @@ Missing features:
    last device used. Bindings in code until the TOML parser is added.
 10. **More keys and buttons**: numpad, Delete/Insert/Home/End/PgUp/PgDn, punctuation, left/right
     modifiers apart, mouse buttons 4 and 5, horizontal wheel, and keys by physical position
-    (WASD stays WASD on AZERTY). **To build:** every key, by physical position; key names in the
-    player's layout (for rebinding menus); left/right modifiers apart; mouse buttons 4 and 5.
-    Horizontal wheel left out.
+    (WASD stays WASD on AZERTY). **Done:** 125 keys read by scan code (named after the US key in
+    that spot), `platform_get_key_name` in the player's layout ("Left Windows", "Num 8"; F13-F24
+    named by the engine), left/right modifiers apart, mouse BACK and FORWARD. Handled: Pause and
+    Num Lock sharing a scan code, Windows' fake Shift presses around numpad keys, both Shifts
+    released with one message, input without scan codes. `DELETE` is `DELETE_KEY` (a
+    `windows.h` macro). Print Screen never reads as down (Windows only reports its release).
+    Not handled: AltGr also reads as left Ctrl. Horizontal wheel left out. Tests fake a French
+    keyboard, numpad against arrows, right Ctrl, fake Shift, Pause/Num Lock, side buttons and
+    every key's name (182 checks).
 11. **Cursor control**: hide/show, keep it inside the window, a "mouse is in the window" flag.
     **To build.**
 12. **Raw mouse** (relative motion): only for aiming with a hidden cursor; low priority in 2D.

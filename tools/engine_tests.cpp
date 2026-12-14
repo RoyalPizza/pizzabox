@@ -42,6 +42,15 @@ constexpr int32_t TEST_DPI_MOVE = 10;
 constexpr int32_t TEST_MOUSE_X = 30;
 constexpr int32_t TEST_MOUSE_Y = 20;
 
+// Key messages carry the key's scan code (its physical position) in lparam.
+constexpr uint32_t TEST_SCAN_CODE_SHIFT = 16;
+constexpr LPARAM TEST_EXTENDED_BIT = 1 << 24;
+constexpr uint32_t TEST_SCAN_Q = 0x10;
+constexpr uint32_t TEST_SCAN_NUMPAD_8 = 0x48;
+constexpr uint32_t TEST_SCAN_CONTROL = 0x1d;
+constexpr uint32_t TEST_SCAN_LEFT_SHIFT = 0x2a;
+constexpr uint32_t TEST_SCAN_PAUSE = 0x45;
+
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr uint32_t FRAME_BYTES = WINDOW_SIZE * WINDOW_SIZE * RGBA_BYTES_PER_PIXEL;
@@ -175,6 +184,10 @@ static void test_arena(TestRun* run);
 static void test_game_updates(TestRun* run);
 static void test_window_dpi(TestRun* run, const PlatformState& platform);
 static void test_window_focus(TestRun* run, PlatformState* platform);
+static void test_keys(TestRun* run, PlatformState* platform);
+static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
+                          bool down);
+static bool test_only_key_down(const PlatformState& platform, PlatformKey key);
 static bool test_dpi_changed(HWND window, UINT dpi, int32_t x, int32_t y, SIZE size);
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
@@ -274,6 +287,7 @@ int main()
     test_game_updates(&run);
     test_window_dpi(&run, platform);
     test_window_focus(&run, &platform);
+    test_keys(&run, &platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -490,6 +504,102 @@ static void test_window_focus(TestRun* run, PlatformState* platform)
                     platform->input.mouse_y == TEST_MOUSE_Y,
                "losing focus keeps the mouse position");
     ReleaseCapture();
+}
+
+// Keys go by physical position, apart from the keys that share a scan code; Windows' fake
+// Shift presses are ignored; the side mouse buttons are reported; every key has a name.
+static void test_keys(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+
+    // On a French keyboard the key where US keyboards have Q types A.
+    test_send_key(window, 'A', TEST_SCAN_Q, false, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::Q),
+               "a key reads by position: French A is the Q key");
+    test_send_key(window, 'A', TEST_SCAN_Q, false, false);
+    test_check(run, !platform_is_key_down(*platform, PlatformKey::Q), "letting go reads as up");
+
+    test_send_key(window, VK_UP, TEST_SCAN_NUMPAD_8, true, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::UP),
+               "the up arrow is not numpad 8");
+    test_send_key(window, VK_UP, TEST_SCAN_NUMPAD_8, true, false);
+    test_send_key(window, VK_NUMPAD8, TEST_SCAN_NUMPAD_8, false, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::NUMPAD_8),
+               "numpad 8 is not the up arrow");
+    test_send_key(window, VK_NUMPAD8, TEST_SCAN_NUMPAD_8, false, false);
+
+    test_send_key(window, VK_CONTROL, TEST_SCAN_CONTROL, true, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::RIGHT_CONTROL),
+               "right Ctrl is apart from left Ctrl");
+    test_send_key(window, VK_CONTROL, TEST_SCAN_CONTROL, true, false);
+
+    // With Num Lock on, Windows wraps numpad keys in fake Shift presses with the extended bit.
+    test_send_key(window, VK_SHIFT, TEST_SCAN_LEFT_SHIFT, true, true);
+    PlatformKey no_key = (PlatformKey)PLATFORM_KEY_COUNT;
+    test_check(run, test_only_key_down(*platform, no_key), "fake Shift presses are ignored");
+
+    test_send_key(window, VK_PAUSE, TEST_SCAN_PAUSE, false, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::PAUSE), "Pause is Pause");
+    test_send_key(window, VK_PAUSE, TEST_SCAN_PAUSE, false, false);
+    test_send_key(window, VK_NUMLOCK, TEST_SCAN_PAUSE, true, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::NUM_LOCK),
+               "Num Lock is Num Lock, though it shares Pause's scan code");
+    test_send_key(window, VK_NUMLOCK, TEST_SCAN_PAUSE, true, false);
+
+    // Input made up by programs can lack a scan code; the virtual key is used then.
+    test_send_key(window, VK_DELETE, 0, false, true);
+    test_check(run, test_only_key_down(*platform, PlatformKey::DELETE_KEY),
+               "a key without a scan code is found by its virtual key");
+    test_send_key(window, VK_DELETE, 0, false, false);
+
+    LRESULT result = SendMessageW(window, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON1), 0);
+    test_check(run, result == TRUE &&
+                    platform_is_mouse_button_down(*platform, PlatformMouseButton::BACK),
+               "the back side button is reported");
+    SendMessageW(window, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), 0);
+    SendMessageW(window, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), 0);
+    test_check(run, platform_is_mouse_button_down(*platform, PlatformMouseButton::FORWARD) &&
+                    !platform_is_mouse_button_down(*platform, PlatformMouseButton::BACK),
+               "the forward side button is reported");
+    SendMessageW(window, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), 0);
+
+    uint32_t unnamed = 0;
+    for (uint32_t index = 0; index < PLATFORM_KEY_COUNT; ++index)
+    {
+        char name[PLATFORM_KEY_NAME_CAPACITY];
+        if (!platform_get_key_name((PlatformKey)index, name, sizeof(name)) || name[0] == 0)
+        {
+            log_info("Key %u has no name", index);
+            unnamed += 1;
+        }
+    }
+    test_check(run, unnamed == 0, "every key has a name");
+}
+
+// Sends a key message as Windows would for that key.
+static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
+                          bool down)
+{
+    LPARAM lparam = (LPARAM)scan_code << TEST_SCAN_CODE_SHIFT;
+    if (extended)
+    {
+        lparam |= TEST_EXTENDED_BIT;
+    }
+
+    SendMessageW(window, down ? WM_KEYDOWN : WM_KEYUP, virtual_key, lparam);
+}
+
+// Returns whether key is down and no other key is. A key past the last one checks that none is.
+static bool test_only_key_down(const PlatformState& platform, PlatformKey key)
+{
+    for (uint32_t index = 0; index < PLATFORM_KEY_COUNT; ++index)
+    {
+        if (platform.input.key_down[index] != (index == (uint32_t)key))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Sends WM_DPICHANGED as Windows would, and returns whether the window took the suggested rect.
