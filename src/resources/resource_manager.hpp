@@ -43,8 +43,10 @@ void resource_manager_init(ResourceManager* manager,
                            const char* pack_path);
 
 // Loads a PPM texture from the pack or disk, or returns the one already loaded. The file's bytes
-// are not kept (the GPU has the texture). Returns a handle with value 0 and logs an error on
-// failure (missing or broken file, path longer than PAK_MAX_PATH_LENGTH - 1, table full).
+// are not kept (the GPU has the texture). The manager owns the texture: don't destroy it, or a
+// later load of the same path returns the dead handle. Returns a handle with value 0 and logs an
+// error on failure (missing or broken file, path longer than PAK_MAX_PATH_LENGTH - 1, table
+// full).
 RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, const char* path);
 
 // Finds a compiled shader (.cso) in the pack or loads it from disk and creates it; each call

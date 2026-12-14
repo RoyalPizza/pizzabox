@@ -88,6 +88,16 @@ constexpr uint16_t TEST_WAV_EXTENSIBLE = 0xfffe;
 // Random damage to valid files: the parsers must refuse or accept, never crash, and a failed
 // pack must give its memory back.
 constexpr uint32_t TEST_FUZZ_ROUNDS = 600;
+
+// Shaders through the resource manager, a full texture table, and the platform's lifecycle.
+constexpr const char* TEST_SHIPPED_SHADER = "resources/shaders/shimmer.cso";
+constexpr const char* TEST_PACK_SHADER = "s.cso";
+constexpr DWORD TEST_TIMER_SLEEP_MILLISECONDS = 30;
+constexpr float TEST_TIMER_LOW_SECONDS = 0.025f;
+constexpr float TEST_TIMER_HIGH_SECONDS = 0.5f;
+constexpr double TEST_WAIT_LIMIT_SECONDS = 1.0;
+constexpr uint32_t TEST_GPU_TIMING_FRAMES = 12;
+constexpr double TEST_GPU_TIMING_LIMIT_MILLISECONDS = 1000.0;
 constexpr int TEST_FUZZ_ARGUMENTS = 3;
 constexpr uint32_t TEST_FUZZ_MAX_DAMAGE = 6;
 
@@ -97,6 +107,9 @@ constexpr uint32_t TEST_FUZZ_MAX_DAMAGE = 6;
 // The first handle is destroyed (+1) and the slot then reused this many times: with a 16-bit
 // generation the next texture there would get the first handle's generation back.
 constexpr uint32_t TEST_STALE_ROUNDS = 65535;
+
+// The slot part of a texture handle (its low 9 bits, see renderer_directx11.cpp).
+constexpr uint32_t TEST_HANDLE_SLOT_MASK = 0x1ff;
 constexpr uint32_t TEST_GUESSED_HANDLES = 32;
 constexpr int32_t TEST_REFUSED_WINDOW = 100000;
 constexpr uint32_t TEST_NOT_A_BLEND_MODE = 7;
@@ -325,6 +338,7 @@ constexpr uint16_t BAD_INDICES[] = { 0, 1, 2, 0, 2, 9 };
 constexpr float EIGHTH_TURN = 0.785398163f;
 constexpr uint32_t ANTI_ALIASING_SAMPLES = 4;
 constexpr uint32_t IMPOSSIBLE_SAMPLES = 64;
+constexpr uint32_t TEST_NOTHING_DRAWN = UINT32_MAX;
 constexpr int32_t RESIZED_WINDOW = 48;
 constexpr uint32_t MIN_PARTIAL_PIXELS = 20;
 
@@ -382,6 +396,9 @@ static void test_arena_random(TestRun* run);
 static void test_resource_packs(TestRun* run, RendererState* renderer);
 static void test_ppm_textures(TestRun* run, RendererState* renderer);
 static void test_wav_parsing(TestRun* run);
+static void test_resource_shaders_and_limits(TestRun* run, RendererState* renderer);
+static void test_platform_lifecycle(TestRun* run, PlatformState* platform,
+                                    RendererState* renderer);
 static void test_fuzz_parsers(TestRun* run, RendererState* renderer, uint32_t rounds);
 static void test_renderer_misuse(TestRun* run, RendererState* renderer,
                                  const PlatformState& platform);
@@ -463,6 +480,7 @@ static void test_compressed_textures(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run,
                              RendererState* renderer,
                              const PlatformState& platform);
+// Counts partly covered pixels of a turned white square; TEST_NOTHING_DRAWN if it didn't draw.
 static uint32_t test_count_partial_pixels(RendererState* renderer);
 static bool test_restart_renderer(RendererState* renderer,
                                   const PlatformState& platform,
@@ -558,6 +576,7 @@ int main(int argc, char** argv)
     test_resource_packs(&run, &renderer);
     test_ppm_textures(&run, &renderer);
     test_wav_parsing(&run);
+    test_resource_shaders_and_limits(&run, &renderer);
     test_audio_voices(&run);
     test_fuzz_parsers(&run, &renderer, TEST_FUZZ_ROUNDS);
 
@@ -572,6 +591,7 @@ int main(int argc, char** argv)
     test_minimized_window(&run, &platform);
     test_platform_misuse(&run, &platform);
     test_message_storm(&run, &platform);
+    test_platform_lifecycle(&run, &platform, &renderer);
     test_action_chaos(&run);
     test_gamepads(&run, &platform);
     test_actions(&run);
@@ -623,7 +643,10 @@ static void test_texture_lifetime(TestRun* run, RendererState* renderer)
 
     RendererTextureHandle second = test_create_texture(renderer);
     test_check(run, second.value != 0, "a texture can be created after a destroy");
-    test_check(run, second.value != first.value, "a reused slot gets a new handle");
+    test_check(run, second.value != first.value &&
+                    (second.value & TEST_HANDLE_SLOT_MASK) ==
+                        (first.value & TEST_HANDLE_SLOT_MASK),
+               "a reused slot gets a new handle");
 
     renderer_begin_frame(renderer, RendererColor{ 0.0f, 0.0f, 0.0f });
     renderer_draw_texture(renderer, first, rect);
@@ -715,8 +738,22 @@ static void test_arena_edges(TestRun* run)
                "a size of 0 gives a pointer and no bytes");
 
     uint8_t* page = (uint8_t*)arena_alloc(&arena, 1, TEST_ARENA_PAGE_ALIGNMENT, "edges");
-    test_check(run, page == nullptr || ((uintptr_t)page % TEST_ARENA_PAGE_ALIGNMENT) == 0,
-               "a page alignment is honored or refused");
+    test_check(run, page != nullptr && ((uintptr_t)page % TEST_ARENA_PAGE_ALIGNMENT) == 0,
+               "a page alignment is honored");
+
+    // Rewinding to a mark forgets what came after it; a mark past the position is ignored.
+    arena_reset(&arena);
+    arena_alloc(&arena, 100, 1, "kept");
+    uint64_t mark = arena_get_mark(arena);
+    uint8_t* dropped = (uint8_t*)arena_alloc(&arena, 200, 1, "dropped");
+    arena_rewind(&arena, mark);
+    uint8_t* reused = (uint8_t*)arena_alloc(&arena, 200, 1, "dropped");
+    test_check(run, mark == 100 && dropped == reused && arena.used == 300,
+               "rewinding to a mark reuses the memory after it");
+    arena_rewind(&arena, arena.used + 1000);
+    test_check(run, arena.used == 300, "a mark past the current position is ignored");
+    test_check(run, arena.tag_stats[1].bytes == 400 && arena.tag_stats[1].count == 2,
+               "tag records still count rewound bytes");
 
     arena_reset(&arena);
     uint8_t* whole = (uint8_t*)arena_alloc(&arena, TEST_ARENA_SIZE, 1, "edges");
@@ -885,32 +922,31 @@ static void test_resource_packs(TestRun* run, RendererState* renderer)
     memcpy(broken, pack, size);
     uint32_t too_many = PAK_MAX_ENTRIES + 1;
     memcpy(broken + 8, &too_many, sizeof(too_many));
-    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
                "a pack with too many entries is refused");
 
     memcpy(broken, pack, size);
     uint32_t bad_length = 0;
     memcpy(broken + TEST_PACK_HEADER_SIZE + 4, &bad_length, sizeof(bad_length));
-    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
                "a pack entry with an empty path is refused");
     bad_length = PAK_MAX_PATH_LENGTH;
     memcpy(broken + TEST_PACK_HEADER_SIZE + 4, &bad_length, sizeof(bad_length));
-    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
                "a pack entry with too long a path is refused");
 
     memcpy(broken, pack, size);
     broken[0] ^= 0xff;
-    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
                "a file that isn't a pack is refused");
     memcpy(broken, pack, size);
     broken[4] += 1;
-    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
                "a pack of another version is refused");
-    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 5),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 5) && arena.used == 0,
                "a pack too short for its header is refused");
-    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 0),
+    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 0) && arena.used == 0,
                "an empty pack is refused");
-    test_check(run, arena.used == 0, "no broken pack kept any memory");
     arena_shutdown(&arena);
 }
 
@@ -947,9 +983,9 @@ static void test_ppm_textures(TestRun* run, RendererState* renderer)
     log_info("The next errors are expected: the tests load broken PPM files");
     test_check(run, test_ppm_fails_cleanly(&manager, "P6 1 1 255 abc"), "binary PPM is refused");
     test_check(run, test_ppm_fails_cleanly(&manager, "P3 0 1 255"), "a width of 0 is refused");
-    test_check(run, test_ppm_fails_cleanly(&manager, "P3 20000 1 255 0 0 0"),
-               "a texture past 16384 pixels is refused before allocating");
-    test_check(run, test_ppm_fails_cleanly(&manager, "P3 99999999999 1 255 0 0 0"),
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 16385 1 255 0 0 0"),
+               "a texture past 16384 pixels is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 1 1 99999999999 0 0 0"),
                "a number too big to hold is refused");
     test_check(run, test_ppm_fails_cleanly(&manager, "P3 1 1 70000 0 0 0"),
                "a maxval past 65535 is refused");
@@ -963,15 +999,81 @@ static void test_ppm_textures(TestRun* run, RendererState* renderer)
                "a header cut off by a comment is refused");
     test_check(run, test_ppm_fails_cleanly(&manager, "P"), "a one-byte file is refused");
 
+    // A real, good file at a path too long to cache: refused for its path alone.
     char long_path[TEST_LONG_PATH_LENGTH + 1];
-    memset(long_path, 'a', TEST_LONG_PATH_LENGTH);
-    long_path[TEST_LONG_PATH_LENGTH] = 0;
+    int prefix = snprintf(long_path, sizeof(long_path), "%s/", TEST_RESOURCE_FOLDER);
+    memset(long_path + prefix, 'a', TEST_LONG_PATH_LENGTH - (uint32_t)prefix - 4);
+    memcpy(long_path + TEST_LONG_PATH_LENGTH - 4, ".ppm", 5);
+    test_write_file(long_path, TEST_TWO_PIXEL_PPM, strlen(TEST_TWO_PIXEL_PPM));
     test_check(run, resource_manager_load_texture(&manager, long_path).value == 0 &&
-                    manager.texture_count == 1,
-               "a path too long to cache is refused");
+                    manager.texture_count == 1 && arena.used == 0,
+               "a good file at a path too long to cache is refused");
     test_check(run, resource_manager_load_texture(&manager, TEST_MISSING_PACK).value == 0 &&
                     arena.used == 0,
                "a missing file fails and keeps nothing");
+    arena_shutdown(&arena);
+}
+
+// Shaders load from loose files and packs (a new shader each call, nothing kept in the arena);
+// the texture table refuses its 65th texture.
+static void test_resource_shaders_and_limits(TestRun* run, RendererState* renderer)
+{
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_RESOURCE_ARENA_SIZE, "shaders"))
+    {
+        test_check(run, false, "an arena for the shader tests can be created");
+        return;
+    }
+
+    static ResourceManager manager = {};
+    resource_manager_init(&manager, &arena, renderer, TEST_MISSING_PACK);
+    RendererShaderHandle first = resource_manager_load_shader(&manager, TEST_SHIPPED_SHADER);
+    RendererShaderHandle second = resource_manager_load_shader(&manager, TEST_SHIPPED_SHADER);
+    test_check(run, first.value != 0 && second.value != 0 && first.value != second.value &&
+                    arena.used == 0,
+               "a loose shader loads, each call makes a new one, and nothing stays in the arena");
+    renderer_destroy_shader(renderer, first);
+    renderer_destroy_shader(renderer, second);
+
+    static uint8_t bytecode[SHADER_FILE_MAX];
+    static uint8_t pack[SHADER_FILE_MAX + TEST_FILE_CAPACITY];
+    FILE* file = file_open(TEST_SHIPPED_SHADER, "rb");
+    uint64_t bytecode_size = file ? fread(bytecode, 1, sizeof(bytecode), file) : 0;
+    if (file)
+    {
+        fclose(file);
+    }
+    uint32_t size = test_pack_begin(pack, 1);
+    size = test_pack_add(pack, size, ResourceType::SHADER, TEST_PACK_SHADER, bytecode,
+                         bytecode_size);
+    bool loaded = test_load_pack(&manager, &arena, renderer, pack, size);
+    uint64_t used = arena.used;
+    RendererShaderHandle packed = resource_manager_load_shader(&manager, TEST_PACK_SHADER);
+    test_check(run, bytecode_size > 0 && loaded && packed.value != 0 && arena.used == used,
+               "a packed shader loads");
+    renderer_destroy_shader(renderer, packed);
+
+    arena_reset(&arena);
+    resource_manager_init(&manager, &arena, renderer, TEST_MISSING_PACK);
+    bool all_loaded = true;
+    RendererTextureHandle textures[RESOURCE_MAX_TEXTURES] = {};
+    char path[PAK_MAX_PATH_LENGTH];
+    for (uint32_t index = 0; index < RESOURCE_MAX_TEXTURES; ++index)
+    {
+        snprintf(path, sizeof(path), "%s/table%u.ppm", TEST_RESOURCE_FOLDER, index);
+        test_write_file(path, TEST_TWO_PIXEL_PPM, strlen(TEST_TWO_PIXEL_PPM));
+        textures[index] = resource_manager_load_texture(&manager, path);
+        all_loaded = all_loaded && textures[index].value != 0;
+    }
+    log_info("The next error is expected: the test overfills the texture table");
+    snprintf(path, sizeof(path), "%s/table%u.ppm", TEST_RESOURCE_FOLDER, RESOURCE_MAX_TEXTURES);
+    test_write_file(path, TEST_TWO_PIXEL_PPM, strlen(TEST_TWO_PIXEL_PPM));
+    test_check(run, all_loaded && resource_manager_load_texture(&manager, path).value == 0,
+               "the texture table holds 64 textures and refuses the next");
+    for (RendererTextureHandle texture : textures)
+    {
+        renderer_destroy_texture(renderer, texture);
+    }
     arena_shutdown(&arena);
 }
 
@@ -1045,12 +1147,17 @@ static void test_audio_voices(TestRun* run)
         all_played = all_played && audio_play_sound(&audio, sound, false);
     }
     Sleep(TEST_SOUND_SETTLE_MILLISECONDS);
+    AudioVoice* oldest = &audio.voices[0];
+    for (AudioVoice& voice : audio.voices)
+    {
+        oldest = voice.play_order < oldest->play_order ? &voice : oldest;
+    }
     bool replaced = audio_play_sound(&audio, sound, false);
     AudioVoice* newest = test_newest_voice(&audio);
     XAUDIO2_VOICE_STATE voice_state = {};
     newest->voice->GetState(&voice_state, 0);
-    test_check(run, all_played && replaced && voice_state.BuffersQueued == 1 &&
-                    voice_state.SamplesPlayed == 0,
+    test_check(run, all_played && replaced && newest == oldest &&
+                    voice_state.BuffersQueued == 1 && voice_state.SamplesPlayed == 0,
                "with every voice busy, a new sound cuts off the oldest and starts alone");
 
     uint8_t other[TEST_FILE_CAPACITY];
@@ -1069,6 +1176,14 @@ static void test_audio_voices(TestRun* run)
     log_info("The next 2 errors are expected: every voice loops, then the sound is empty");
     test_check(run, !audio_play_sound(&audio, sound, false),
                "with every voice looping, a new sound is refused");
+    bool loops_kept = true;
+    for (AudioVoice& voice : audio.voices)
+    {
+        XAUDIO2_VOICE_STATE loop_state = {};
+        voice.voice->GetState(&loop_state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        loops_kept = loops_kept && voice.looping && loop_state.BuffersQueued == 1;
+    }
+    test_check(run, loops_kept, "the refused sound left every loop playing");
     test_check(run, !audio_play_sound(&audio, AudioSound{}, false), "an empty sound is refused");
     audio_shutdown(&audio);
 }
@@ -1288,7 +1403,7 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     renderer_draw_texture(renderer, first, RendererRect{ 0, 0, 1, 1 });
     renderer_end_frame(renderer);
     test_check(run, latest.value != 0 && renderer_get_frame_stats(*renderer).quads == 0,
-               "a handle stays dead after its slot's generation passes 16 bits");
+               "a handle stays dead after 65536 reuses of its slot (where 16 bits wrapped)");
     renderer_destroy_texture(renderer, latest);
 
     log_info("The next errors are expected: the tests misuse the renderer on purpose");
@@ -1315,24 +1430,33 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     renderer_destroy_texture(renderer, smooth);
     renderer_destroy_texture(renderer, plain);
 
-    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    // Half-transparent red over grey: ALPHA gives 0.75, 0.25, 0.25; any other mode differs.
+    renderer_begin_frame(renderer, RendererColor{ 0.5f, 0.5f, 0.5f });
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
     renderer_set_blend_mode(renderer, (RendererBlendMode)TEST_NOT_A_BLEND_MODE);
-    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0, 0.5f });
     std::array<uint8_t, FRAME_BYTES> pixels = {};
     bool captured = test_capture(renderer, pixels.data(), pixels.size());
     TestColor red = { CHANNEL_MAX, 0, 0 };
-    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
-               "a blend mode that isn't one is refused and drawing goes on");
+    TestColor black = { 0, 0, 0 };
+    test_check(run, captured && test_pixel_near(pixels.data(), SQUARE_CENTER, SQUARE_CENTER,
+                                                0.75f, 0.25f, 0.25f),
+               "a blend mode that isn't one is refused and the last one stays");
 
+    // A NaN scissor is an empty one (its edges become 0): nothing draws through it.
     float nan = NAN;
+    RendererRect everything = { 0, 0, (float)WINDOW_SIZE, (float)WINDOW_SIZE };
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_set_scissor(renderer, RendererRect{ nan, nan, nan, nan });
+    renderer_draw_rect(renderer, everything, RendererColor{ 1, 1, 1 });
     renderer_clear_scissor(renderer);
     renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, nan, 0 });
     renderer_draw_rect(renderer, RendererRect{ nan, 0, nan, 1 }, RendererColor{ 1, 1, 1 });
     captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 3, 3, black),
+               "a NaN scissor lets nothing through");
     test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
-               "NaN in a scissor, a color or a rect draws nothing wrong (a NaN channel is 0)");
+               "a NaN color channel is 0 and a NaN rect draws nothing");
 
     // With a fixed game size, the game image is one of the renderer's own textures too.
     renderer_shutdown(renderer);
@@ -1344,10 +1468,14 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     fixed.game_height = TEST_FIXED_GAME_HEIGHT;
     bool started = renderer_init(renderer, fixed);
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    // Handle 1 is the white texture: drawing it is harmless and allowed, so it isn't drawn here.
     for (uint32_t slot = 1; slot <= TEST_GUESSED_HANDLES; ++slot)
     {
         renderer_set_render_target(renderer, RendererTextureHandle{ slot });
-        renderer_draw_texture(renderer, RendererTextureHandle{ slot }, test_square(1, 1));
+        if (slot > 1)
+        {
+            renderer_draw_texture(renderer, RendererTextureHandle{ slot }, test_square(1, 1));
+        }
         renderer_destroy_texture(renderer, RendererTextureHandle{ slot });
     }
     renderer_set_render_target(renderer, RendererTextureHandle{});
@@ -1357,7 +1485,11 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
     int32_t height = 0;
     captured = renderer_capture_frame(renderer, tiny.data(), tiny.size(), &width, &height);
     renderer_end_frame(renderer);
-    test_check(run, started && captured && tiny[0] == CHANNEL_MAX && tiny[1] == 0,
+    // The guessed handles were drawn at square (1, 1): it must still be the clear color.
+    const uint8_t* guessed = tiny.data() + (SQUARE_CENTER * 2 * TEST_FIXED_GAME_WIDTH +
+                                            (int32_t)SQUARE_SIZE + 2) * RGBA_BYTES_PER_PIXEL;
+    test_check(run, started && captured && tiny[0] == CHANNEL_MAX && tiny[1] == 0 &&
+                    guessed[0] == 0 && guessed[1] == 0 && guessed[2] == 0,
                "guessed handles can't draw into, draw from or destroy the game image");
 
     // A size the GPU refuses: the renderer stops cleanly, and every call is safe afterwards.
@@ -1719,7 +1851,21 @@ static void test_chaos_run(TestRun* run, RendererState* renderer, const char* se
         renderer_destroy_shader(renderer, shader);
     }
     font_shutdown(&font, renderer);
-    test_check(run, test_red_rect_shows(renderer) || strcmp(setup, "plain") != 0,
+
+    // Read back at the game size, which with a fixed game size isn't the window's.
+    int32_t game_width = 0;
+    int32_t game_height = 0;
+    renderer_get_game_size(*renderer, &game_width, &game_height);
+    static uint8_t after[FRAME_BYTES];
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, RendererRect{ 0, 0, 4, 4 }, RendererColor{ 1, 0, 0 });
+    int32_t width = 0;
+    int32_t height = 0;
+    bool captured = renderer_capture_frame(renderer, after, sizeof(after), &width, &height);
+    renderer_end_frame(renderer);
+    const uint8_t* corner = after + (game_width + 1) * RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && width == game_width && corner[0] == CHANNEL_MAX &&
+                    corner[1] == 0,
                "the renderer draws normally after the chaos");
 }
 
@@ -2699,6 +2845,74 @@ static void test_platform_init_titles(TestRun* run)
     platform_shutdown(&platform);
 }
 
+// Timing, the mouse wheel's notches, closing the window, waiting for messages, showing the
+// window; and the renderer ignoring a minimized size, switching vsync and timing the GPU.
+static void test_platform_lifecycle(TestRun* run, PlatformState* platform,
+                                    RendererState* renderer)
+{
+    double started = platform_get_seconds(*platform);
+    platform_get_delta_seconds(platform);
+    Sleep(TEST_TIMER_SLEEP_MILLISECONDS);
+    float delta = platform_get_delta_seconds(platform);
+    test_check(run, delta > TEST_TIMER_LOW_SECONDS && delta < TEST_TIMER_HIGH_SECONDS &&
+                    platform_get_seconds(*platform) > started,
+               "the frame timer measures a 30 ms sleep, and time since start grows");
+
+    HWND window = (HWND)platform->window_handle;
+    PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+    PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+    PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)(-WHEEL_DELTA)), 0);
+    platform_poll_events(platform);
+    float wheel = platform->input.mouse_wheel;
+    platform_poll_events(platform);
+    test_check(run, wheel == 1.0f && platform->input.mouse_wheel == 0.0f,
+               "wheel notches add up over a poll and start again at 0");
+
+    double before_wait = platform_get_seconds(*platform);
+    PostMessageW(window, WM_NULL, 0, 0);
+    platform_wait_for_events(platform);
+    test_check(run, platform_get_seconds(*platform) - before_wait < TEST_WAIT_LIMIT_SECONDS,
+               "waiting for events returns when a message arrives");
+
+    test_check(run, !platform_should_quit(*platform), "the window isn't closing");
+    SendMessageW(window, WM_CLOSE, 0, 0);
+    test_check(run, platform_should_quit(*platform) && IsWindow(window),
+               "closing the window asks the game to quit (the window stays until shutdown)");
+    platform->quit_requested = false;
+
+    platform_show_window(platform);
+    test_check(run, IsWindowVisible(window) != FALSE, "the window shows when asked");
+    ShowWindow(window, SW_HIDE);
+
+    uint32_t problems = log_get_problem_count();
+    test_check(run, renderer_resize(renderer, 0, WINDOW_SIZE) &&
+                    renderer_resize(renderer, WINDOW_SIZE, 0) && test_red_rect_shows(renderer),
+               "a minimized size (0) is ignored by the renderer");
+    renderer_set_vsync(renderer, true);
+    bool vsync_on = test_red_rect_shows(renderer);
+    renderer_set_vsync(renderer, false);
+    for (uint32_t frame = 0; frame < TEST_GPU_TIMING_FRAMES; ++frame)
+    {
+        renderer_wait_for_frame(renderer);
+        renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+        renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+        renderer_end_frame(renderer);
+    }
+    test_check(run, vsync_on && test_red_rect_shows(renderer) &&
+                    log_get_problem_count() == problems,
+               "frames draw with vsync on and off, logging nothing");
+
+    RendererGpuTime gpu = renderer_get_gpu_time(*renderer);
+    if (!gpu.available)
+    {
+        log_info("This GPU gives no frame timings; the GPU time check is skipped");
+    }
+    test_check(run, !gpu.available ||
+                    (gpu.milliseconds >= 0.0 &&
+                     gpu.milliseconds < TEST_GPU_TIMING_LIMIT_MILLISECONDS),
+               "GPU frame times, when the GPU gives them, are sensible");
+}
+
 // Random input messages with random parameters, mixed with random mode, cursor and text input
 // changes. Afterwards the input state must still make sense, and losing focus must let go of
 // everything.
@@ -2756,10 +2970,6 @@ static void test_message_storm(TestRun* run, PlatformState* platform)
         const PlatformInput& input = platform->input;
         sane = sane && input.text_length < PLATFORM_TEXT_CAPACITY &&
                input.text[input.text_length] == 0 && strlen(input.text) == input.text_length;
-        for (bool down : input.key_down)
-        {
-            sane = sane && ((uint8_t)down == 0 || (uint8_t)down == 1);
-        }
     }
 
     platform_set_cursor_confined(platform, false);
@@ -2781,7 +2991,7 @@ static void test_message_storm(TestRun* run, PlatformState* platform)
     ShowWindow(window, SW_HIDE);
     platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
 
-    test_check(run, sane, "30000 random input messages leave the input state sensible");
+    test_check(run, sane, "30000 random input messages leave the typed text well formed");
     test_check(run, all_up, "after the storm, losing focus lets go of every key and button");
     test_check(run, log_get_problem_count() == problems, "the storm logged no problem");
 }
@@ -3187,7 +3397,10 @@ static void test_camera_drawing(TestRun* run, RendererState* renderer)
     test_check(run, captured && test_square_is(pixels.data(), 3, 3, black),
                "zoomed rects don't spill");
 
-    // A new frame starts in screen space.
+    // A new frame starts in screen space, even after a frame that ended with a camera set.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_camera(renderer, zoomed);
+    renderer_end_frame(renderer);
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
     captured = test_capture(renderer, pixels.data(), pixels.size());
@@ -3393,9 +3606,22 @@ static void test_sprites(TestRun* run, RendererState* renderer)
                         test_square_is(pixels.data(), 2, 2, black),
                "the pivot is the center of rotation");
 
-    // Sprites batch with everything else.
+    // Plain, flipped and rotated sprites and a rect share one draw.
+    RendererSprite batch_plain = {};
+    batch_plain.texture = across;
+    batch_plain.rect = test_square(0, 0);
+    RendererSprite batch_flipped = batch_plain;
+    batch_flipped.flip_x = true;
+    batch_flipped.flip_y = true;
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_sprite(renderer, batch_plain);
+    renderer_draw_sprite(renderer, batch_flipped);
+    renderer_draw_sprite(renderer, swung);
+    renderer_draw_rect(renderer, test_square(3, 3), RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
     RendererFrameStats stats = renderer_get_frame_stats(*renderer);
-    test_check(run, stats.draw_calls == 1, "flipped and rotated sprites batch normally");
+    test_check(run, stats.quads == 4 && stats.draw_calls == 1,
+               "flipped and rotated sprites batch with each other and with rects");
 
     renderer_destroy_texture(renderer, down);
     renderer_destroy_texture(renderer, across);
@@ -3480,7 +3706,10 @@ static void test_blend_modes(TestRun* run, RendererState* renderer)
     test_check(run, stats.draw_calls == 5,
                "a blend mode change starts a new draw, the same mode doesn't");
 
-    // A new frame starts with ALPHA.
+    // A new frame starts with ALPHA, even after a frame that ended in ADDITIVE.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_blend_mode(renderer, RendererBlendMode::ADDITIVE);
+    renderer_end_frame(renderer);
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0, 0.5f });
     captured = test_capture(renderer, pixels.data(), pixels.size());
@@ -3578,7 +3807,10 @@ static void test_scissor(TestRun* run, RendererState* renderer)
     test_check(run, stats.quads == 4 && stats.draw_calls == 3,
                "a scissor change starts a new draw, the same scissor doesn't");
 
-    // A new frame starts with no scissor.
+    // A new frame starts with no scissor, even after a frame that ended with one set.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_scissor(renderer, test_square(0, 0));
+    renderer_end_frame(renderer);
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_draw_rect(renderer, everything, RendererColor{ 1, 0, 0 });
     captured = test_capture(renderer, pixels.data(), pixels.size());
@@ -3851,10 +4083,8 @@ static void test_fit_scaling(TestRun* run, RendererState* renderer, const Platfo
                         bottom_right.y == (float)FIT_GAME_HEIGHT,
                "FIT scales the game image to fill the window's width");
 
-    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
-    renderer_draw_rect(renderer, RendererRect{ 0, 0, 8, 8 }, RendererColor{ 1, 0, 0 });
-    renderer_end_frame(renderer);
-    test_check(run, !renderer_is_device_lost(*renderer), "FIT frames draw and present");
+    bool shown = test_window_shows_red(platform, renderer);
+    test_check(run, !renderer_is_device_lost(*renderer) && shown, "FIT frames reach the window");
 }
 
 static void test_shader_textures(TestRun* run, RendererState* renderer)
@@ -4079,17 +4309,17 @@ static uint32_t test_count_partial_pixels(RendererState* renderer)
     renderer_end_frame(renderer);
     renderer_destroy_texture(renderer, white);
 
+    // A frame with no fully white pixel drew nothing: that must not pass as "no partial pixels".
     uint32_t partial = 0;
+    uint32_t full = 0;
     for (int32_t index = 0; captured && index < width * height; ++index)
     {
         uint8_t value = pixels[index * RGBA_BYTES_PER_PIXEL];
-        if (value != 0 && value != CHANNEL_MAX)
-        {
-            partial += 1;
-        }
+        partial += (value != 0 && value != CHANNEL_MAX) ? 1 : 0;
+        full += value == CHANNEL_MAX ? 1 : 0;
     }
 
-    return partial;
+    return full > 0 ? partial : TEST_NOTHING_DRAWN;
 }
 
 static bool test_restart_renderer(RendererState* renderer,

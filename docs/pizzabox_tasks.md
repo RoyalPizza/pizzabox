@@ -93,6 +93,57 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 24: Overnight Testing Of Platform, Renderer And What They Use
+**Status:** Done (2026-12-14, overnight). 153 checks at the start of Goal 23, 352 now.
+
+How it was tested: three independent code reviews (renderer; platform and input; arena,
+resources and parsers), a fourth on the night's own fixes, AddressSanitizer builds of the tests,
+the benchmark and the game, MSVC static analysis (`/analyze`), randomized chaos and storm tests,
+leak tests, a 500,000-round parser fuzz, 1000-seed chaos runs in Debug with the Direct3D debug
+layer, and 15- and 5-minute soaks of the real game (Release, and AddressSanitizer) under random
+posted input, with the window's pixels read back.
+
+Bugs found and fixed (each with a test that fails without the fix):
+
+- **Arena**: a huge size wrapped the bounds check and `memset` ran off the block; bad
+  alignments were only asserted (Release gave wrong pointers); a failed `arena_init` left a
+  capacity with no memory. Added `arena_get_mark` / `arena_rewind`.
+- **Resources**: a pack entry's size was never checked against the file; a broken pack or PPM
+  used up the permanent arena for good; PPM numbers could overflow, values above maxval were
+  taken, sizes weren't capped; loose textures and shaders stayed in the arena after the GPU had
+  them; a path too long to cache leaked a texture on every load; files over 2 GB broke (32-bit
+  `ftell`). The pack tool now writes beside the pack and replaces it only when every file was
+  written, refuses `\` paths and matches extensions in any case.
+- **WAV**: formats XAudio2 can't play were accepted, and a refused sound was left half-filled.
+- **Audio**: with every voice busy, the cut-off sound played on to its end and the new sound
+  waited behind it (`FlushSourceBuffers` keeps the playing buffer); busy voices are now
+  destroyed.
+- **Renderer**: a failed resize or game-image rebuild left null views (crash); an overflowing
+  `renderer_update_texture` region could hang the game; out-of-range blend modes read past an
+  array; guessed handles could destroy or draw from the renderer's own textures; 16-bit handle
+  generations wrapped (now 23 bits, and a slot that would wrap is retired); occluded presents
+  stalled the next wait for a second; buffers weren't resized when Windows changed the
+  fullscreen state; compressed textures could be read past their data (now `pixels_size`);
+  NaN scissors and colors were undefined. Added `font_shutdown`.
+- **Platform**: values past the key, button, axis and mode lists were used as indexes; leaving
+  exclusive fullscreen came after the window restore (DXGI then put its own window back); huge
+  or NaN rumble values were undefined; a failed `platform_init` left the window class
+  registered, and a title over 255 characters failed it; overflowing typed text kept later
+  characters; a size or mode set while minimized was lost or un-minimized the window, and a
+  maximized window came back normal-sized.
+- **A regression of the night's own**: the renderer fix that stops the game image being drawn
+  into itself also blocked the end-of-frame copy into the window, so games with a fixed game
+  size showed a black window. It was on `main` for about an hour (`cf0c28b` to `58513df`); the
+  chaos test caught it, and a new test now reads the window's real pixels.
+
+Found, not fixed (outside the engine): SDL 3.4.22 leaks one handle per start and stop of its
+joystick part (Goal 23, item 8).
+
+Checked and clean: 500,000 damaged packs, PPMs and WAVs under AddressSanitizer; the benchmark
+under AddressSanitizer, plain and with 4x MSAA and gamma; the game under AddressSanitizer for 5
+minutes of random input; 15 minutes of random input on the Release game (memory and handles
+flat, window drawing throughout, clean exit); 300 renderer restarts (memory bounded).
+
 ## Goal 23: Platform Layer Audit
 **Status:** Done (2026-12-14). How it all works: `docs/platform.md`. Items marked **Reconsider later** are listed under Open Decisions.
 

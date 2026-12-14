@@ -116,7 +116,8 @@ few textures (atlases); don't flip state back and forth inside a loop.
 Handles carry a generation, so a handle to a destroyed texture draws nothing even after its slot
 is reused (23 bits: a slot that would wrap is retired, never reused). Up to 256 textures
 (including render targets) at once. The renderer's own textures (the white texture, the game
-image) can't be destroyed, drawn into or drawn from with a guessed handle.
+image) can't be destroyed or drawn into with a guessed handle, and the game image can't be drawn
+into itself.
 
 `RendererTextureDescription`:
 
