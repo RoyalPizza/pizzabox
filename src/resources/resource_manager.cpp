@@ -10,6 +10,7 @@
 constexpr uint64_t RESOURCE_DATA_ALIGNMENT = 16;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr int32_t RGBA_CHANNEL_MAX = 255;
+constexpr uint64_t RGBA_PIXEL_ALIGNMENT = 4;
 
 static bool resource_read_exact(FILE* file, void* data, uint64_t size);
 static bool resource_copy_path(char* target, uint64_t target_size, const char* source);
@@ -384,7 +385,7 @@ static bool resource_decode_ppm_to_rgba(Arena* arena,
 
     uint64_t pixel_count = (uint64_t)(*width) * (uint64_t)(*height);
     uint64_t pixel_bytes = pixel_count * RGBA_BYTES_PER_PIXEL;
-    uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, alignof(uint8_t), "texture_rgba");
+    uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, RGBA_PIXEL_ALIGNMENT, "texture_rgba");
     if (!pixels)
     {
         return false;

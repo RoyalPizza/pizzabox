@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 
+#include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,7 +50,11 @@ void* arena_alloc(Arena* arena, uint64_t size, uint64_t alignment, const char* t
         tag = "untagged";
     }
 
-    uint64_t aligned_used = arena_align_forward(arena->used, alignment);
+    // Align the address, not the offset: the block itself is only as aligned as malloc made it.
+    assert(alignment != 0 && (alignment & (alignment - 1)) == 0);
+    uint64_t base_address = (uint64_t)(uintptr_t)arena->base;
+    uint64_t aligned_address = arena_align_forward(base_address + arena->used, alignment);
+    uint64_t aligned_used = aligned_address - base_address;
     uint64_t next_used = aligned_used + size;
 
     if (next_used > arena->capacity)
@@ -77,13 +82,9 @@ uint64_t arena_get_remaining(const Arena& arena)
     return arena.capacity - arena.used;
 }
 
+// alignment must be a power of two.
 static uint64_t arena_align_forward(uint64_t value, uint64_t alignment)
 {
-    if (alignment == 0)
-    {
-        return value;
-    }
-
     uint64_t mask = alignment - 1;
     return (value + mask) & ~mask;
 }

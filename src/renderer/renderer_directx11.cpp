@@ -17,6 +17,12 @@
 // rectangles doesn't split batches. Untextured shapes sample a 1x1 white texture.
 
 constexpr uint32_t DIRECTX11_MAX_TEXTURES = 256;
+
+// A texture handle's value is (generation << TEXTURE_GENERATION_SHIFT) | (slot + 1).
+constexpr uint32_t TEXTURE_GENERATION_SHIFT = 16;
+constexpr uint32_t TEXTURE_SLOT_MASK = (1u << TEXTURE_GENERATION_SHIFT) - 1;
+constexpr uint32_t TEXTURE_GENERATION_MASK = 0xffff;
+static_assert(DIRECTX11_MAX_TEXTURES < TEXTURE_SLOT_MASK, "texture slots must fit the handle");
 constexpr uint32_t BATCH_TEXTURE_SLOTS = 8;
 constexpr uint32_t VERTICES_PER_QUAD = 4;
 constexpr uint32_t INDICES_PER_QUAD = 6;
@@ -127,12 +133,15 @@ struct Directx11FrameConstants
     float unused_y;
 };
 
+// A texture slot. The generation counts how often the slot was reused, so handles to an older
+// texture in the same slot are rejected.
 struct Directx11Texture
 {
     ID3D11Texture2D* texture;
     ID3D11ShaderResourceView* view;
     int32_t width;
     int32_t height;
+    uint32_t generation;
 };
 
 struct Directx11GpuTimer
@@ -161,6 +170,7 @@ struct Directx11State
     ID3D11Buffer* index_buffer;
     ID3D11Buffer* constant_buffer;
 
+    // Slots up to texture_count have been used; a slot with no view is free.
     Directx11Texture textures[DIRECTX11_MAX_TEXTURES];
     uint32_t texture_count;
     RendererTextureHandle white_texture;
@@ -224,6 +234,8 @@ static void directx11_log_debug_messages(Directx11State* directx11);
 static bool directx11_create_gpu_timers(Directx11State* directx11);
 static void directx11_read_gpu_timers(Directx11State* directx11);
 static void directx11_bind_pipeline(Directx11State* directx11);
+static Directx11Texture* directx11_find_texture(Directx11State* directx11,
+                                                RendererTextureHandle texture);
 static uint32_t directx11_texture_slot(Directx11State* directx11, uint32_t texture_value);
 static bool directx11_open_batch(Directx11State* directx11);
 static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
@@ -407,12 +419,6 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
 
-    if (directx11->texture_count >= DIRECTX11_MAX_TEXTURES)
-    {
-        log_error("DirectX texture table is full");
-        return {};
-    }
-
     if (description.width <= 0 || description.height <= 0 || !description.rgba_pixels)
     {
         log_error("Texture description is empty");
@@ -433,7 +439,20 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
     initial_data.pSysMem = description.rgba_pixels;
     initial_data.SysMemPitch = (UINT)description.width * RGBA_BYTES_PER_PIXEL;
 
-    Directx11Texture* texture = directx11->textures + directx11->texture_count;
+    // Reuse a freed slot before growing the table.
+    uint32_t slot = 0;
+    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    {
+        slot += 1;
+    }
+
+    if (slot >= DIRECTX11_MAX_TEXTURES)
+    {
+        log_error("DirectX texture table is full (%u textures)", DIRECTX11_MAX_TEXTURES);
+        return {};
+    }
+
+    Directx11Texture* texture = directx11->textures + slot;
     HRESULT result = directx11->device->CreateTexture2D(&texture_description,
                                                         &initial_data,
                                                         &texture->texture);
@@ -453,11 +472,38 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 
     texture->width = description.width;
     texture->height = description.height;
-    directx11->texture_count += 1;
+    if (slot == directx11->texture_count)
+    {
+        directx11->texture_count += 1;
+    }
 
     RendererTextureHandle handle = {};
-    handle.value = directx11->texture_count;
+    handle.value = (texture->generation << TEXTURE_GENERATION_SHIFT) | (slot + 1);
     return handle;
+}
+
+void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    Directx11Texture* entry = directx11_find_texture(directx11, texture);
+    if (!entry)
+    {
+        return;
+    }
+
+    // The open batch may still draw with it.
+    for (uint32_t slot = 0; slot < directx11->batch_texture_count; ++slot)
+    {
+        if (directx11->batch_textures[slot] == texture.value)
+        {
+            directx11_flush(directx11);
+            break;
+        }
+    }
+
+    directx11_release((IUnknown**)&entry->view);
+    directx11_release((IUnknown**)&entry->texture);
+    entry->generation = (entry->generation + 1) & TEXTURE_GENERATION_MASK;
 }
 
 void renderer_draw_texture(RendererState* renderer,
@@ -465,14 +511,13 @@ void renderer_draw_texture(RendererState* renderer,
                            RendererRect rect)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
-
-    if (texture.value == 0 || texture.value > directx11->texture_count)
+    const Directx11Texture* entry = directx11_find_texture(directx11, texture);
+    if (!entry)
     {
         return;
     }
 
-    const Directx11Texture& entry = directx11->textures[texture.value - 1];
-    RendererRect source = { 0.0f, 0.0f, (float)entry.width, (float)entry.height };
+    RendererRect source = { 0.0f, 0.0f, (float)entry->width, (float)entry->height };
     RendererColor white = { 1.0f, 1.0f, 1.0f, 1.0f };
     renderer_draw_texture_region(renderer, texture, rect, source, white);
 }
@@ -484,15 +529,14 @@ void renderer_draw_texture_region(RendererState* renderer,
                                   RendererColor color)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
-
-    if (texture.value == 0 || texture.value > directx11->texture_count)
+    const Directx11Texture* entry = directx11_find_texture(directx11, texture);
+    if (!entry)
     {
         return;
     }
 
-    const Directx11Texture& entry = directx11->textures[texture.value - 1];
-    float inverse_width = 1.0f / (float)entry.width;
-    float inverse_height = 1.0f / (float)entry.height;
+    float inverse_width = 1.0f / (float)entry->width;
+    float inverse_height = 1.0f / (float)entry->height;
 
     float u_left = source.x * inverse_width;
     float u_right = (source.x + source.width) * inverse_width;
@@ -1102,6 +1146,27 @@ static void directx11_bind_pipeline(Directx11State* directx11)
     context->OMSetRenderTargets(1, &directx11->render_target, nullptr);
 }
 
+// Returns the live texture a handle refers to, or nullptr for 0, a destroyed texture or garbage.
+static Directx11Texture* directx11_find_texture(Directx11State* directx11,
+                                                RendererTextureHandle texture)
+{
+    uint32_t slot_plus_one = texture.value & TEXTURE_SLOT_MASK;
+    uint32_t generation = texture.value >> TEXTURE_GENERATION_SHIFT;
+
+    if (slot_plus_one == 0 || slot_plus_one > directx11->texture_count)
+    {
+        return nullptr;
+    }
+
+    Directx11Texture* entry = directx11->textures + (slot_plus_one - 1);
+    if (!entry->view || entry->generation != generation)
+    {
+        return nullptr;
+    }
+
+    return entry;
+}
+
 // Returns the batch slot holding the texture, adding it (and flushing first if all slots are
 // taken).
 static uint32_t directx11_texture_slot(Directx11State* directx11, uint32_t texture_value)
@@ -1179,6 +1244,7 @@ static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
 static void directx11_flush(Directx11State* directx11)
 {
     uint32_t quad_count = directx11->batch_quad_count;
+    uint32_t texture_count = directx11->batch_texture_count;
     bool was_open = directx11->batch_vertices != nullptr;
 
     directx11->batch_vertices = nullptr;
@@ -1198,12 +1264,13 @@ static void directx11_flush(Directx11State* directx11)
     }
 
     ID3D11ShaderResourceView* views[BATCH_TEXTURE_SLOTS] = {};
-    for (uint32_t slot = 0; slot < BATCH_TEXTURE_SLOTS; ++slot)
+    for (uint32_t slot = 0; slot < texture_count; ++slot)
     {
-        uint32_t texture_value = directx11->batch_textures[slot];
-        if (texture_value != 0)
+        RendererTextureHandle texture = { directx11->batch_textures[slot] };
+        const Directx11Texture* entry = directx11_find_texture(directx11, texture);
+        if (entry)
         {
-            views[slot] = directx11->textures[texture_value - 1].view;
+            views[slot] = entry->view;
         }
     }
 

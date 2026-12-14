@@ -29,6 +29,8 @@ cl %FLAGS% src\main.cpp %ENGINE_OBJECTS% /Fe:bin\pizzabox.exe /link %LINK_FLAGS%
 if errorlevel 1 exit /b 1
 cl %FLAGS% tools\benchmark.cpp %ENGINE_OBJECTS% /Fe:bin\benchmark.exe /link %LINK_FLAGS% %LIBS%
 if errorlevel 1 exit /b 1
+cl %FLAGS% tools\engine_tests.cpp %ENGINE_OBJECTS% /Fe:bin\engine_tests.exe /link %LINK_FLAGS% %LIBS%
+if errorlevel 1 exit /b 1
 cl %FLAGS% tools\pack_resources.cpp obj\log.obj obj\file.obj /Fe:bin\pack_resources.exe /link %LINK_FLAGS%
 if errorlevel 1 exit /b 1
 cl %FLAGS% tools\generate_audio_assets.cpp obj\log.obj obj\file.obj /Fe:bin\generate_audio_assets.exe /link %LINK_FLAGS%

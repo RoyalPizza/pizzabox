@@ -22,7 +22,8 @@ struct RendererState
     void* backend;
 };
 
-// A texture created by the renderer. A value of 0 means no texture.
+// A texture created by the renderer. A value of 0 means no texture. A handle to a destroyed
+// texture stays invalid even after its slot is reused, so drawing with it does nothing.
 struct RendererTextureHandle
 {
     uint32_t value;
@@ -96,6 +97,9 @@ void renderer_draw_triangle(RendererState* renderer,
 // Uploads RGBA pixels as a texture. Returns a handle with value 0 on failure.
 RendererTextureHandle renderer_create_texture(RendererState* renderer,
                                               const RendererTextureDescription& description);
+
+// Releases a texture. Ignores invalid handles.
+void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture);
 
 // Draws a whole texture stretched over rect. Ignores invalid handles.
 void renderer_draw_texture(RendererState* renderer,

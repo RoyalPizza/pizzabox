@@ -31,7 +31,7 @@ void arena_shutdown(Arena* arena);
 // Forgets every allocation, keeping the memory for reuse.
 void arena_reset(Arena* arena);
 
-// Returns size zeroed bytes aligned to alignment, recording them under tag.
+// Returns size zeroed bytes aligned to alignment (a power of two), recording them under tag.
 // Returns nullptr and logs an error if the arena is full.
 void* arena_alloc(Arena* arena, uint64_t size, uint64_t alignment, const char* tag);
 
