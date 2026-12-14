@@ -50,6 +50,12 @@ struct RendererDescription
     int32_t game_width;
     int32_t game_height;
     RendererScaleMode scale_mode = RendererScaleMode::INTEGER;
+
+    // Anti-aliasing for the game image: 1 is off (the default; upright pixel art doesn't need
+    // it), 2, 4 or 8 smooth the edges of rotated sprites, triangles and meshes. Falls back to 1
+    // with a warning if the GPU can't do it. Render targets made by the game are not
+    // anti-aliased.
+    uint32_t multisample_count = 1;
 };
 
 struct RendererState

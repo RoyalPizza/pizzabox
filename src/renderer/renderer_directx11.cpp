@@ -221,7 +221,14 @@ struct Directx11State
     int32_t game_width;
     int32_t game_height;
     bool has_game_target;
+    bool fixed_game_size;
     RendererScaleMode scale_mode;
+
+    // With anti-aliasing the game draws into msaa_texture, which is resolved (averaged) into
+    // game_texture before game_texture is scaled into the window or captured.
+    uint32_t sample_count;
+    ID3D11Texture2D* msaa_texture;
+    ID3D11RenderTargetView* msaa_target;
     RendererTextureHandle game_texture;
 
     // Where draws go: a render target, or handle 0 for the game image; and its size.
@@ -312,6 +319,10 @@ static bool directx11_create_target_texture(Directx11State* directx11,
                                            int32_t height,
                                            RendererTextureHandle* handle);
 static ID3D11RenderTargetView* directx11_current_target_view(Directx11State* directx11);
+static void directx11_check_sample_count(Directx11State* directx11);
+static bool directx11_create_game_image(Directx11State* directx11);
+static void directx11_release_game_image(Directx11State* directx11);
+static void directx11_resolve_game_image(Directx11State* directx11);
 static Directx11View directx11_screen_view(int32_t target_width, int32_t target_height);
 static void directx11_set_view(Directx11State* directx11, const Directx11View& view);
 static bool directx11_upload_constants(Directx11State* directx11,
@@ -355,11 +366,13 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     directx11->width = description.width;
     directx11->height = description.height;
     directx11->vsync = description.vsync;
-    directx11->has_game_target = description.game_width > 0 && description.game_height > 0;
+    directx11->fixed_game_size = description.game_width > 0 && description.game_height > 0;
     directx11->scale_mode = description.scale_mode;
+    directx11->sample_count = description.multisample_count > 1 ? description.multisample_count
+                                                                 : 1;
     directx11->game_width = description.width;
     directx11->game_height = description.height;
-    if (directx11->has_game_target)
+    if (directx11->fixed_game_size)
     {
         directx11->game_width = description.game_width;
         directx11->game_height = description.game_height;
@@ -375,6 +388,13 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
                    directx11_create_buffers(directx11) &&
                    directx11_create_gpu_timers(directx11);
 
+    // An offscreen game image is needed for a fixed size and for anti-aliasing.
+    if (created)
+    {
+        directx11_check_sample_count(directx11);
+        directx11->has_game_target = directx11->fixed_game_size || directx11->sample_count > 1;
+    }
+
     if (!created)
     {
         directx11_release_all(directx11);
@@ -389,25 +409,17 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     white.rgba_pixels = &WHITE_PIXEL;
     directx11->white_texture = renderer_create_texture(renderer, white);
     if (directx11->white_texture.value == 0 ||
-        (directx11->has_game_target &&
-         !directx11_create_target_texture(directx11, directx11->game_width,
-                                          directx11->game_height, &directx11->game_texture)))
+        (directx11->has_game_target && !directx11_create_game_image(directx11)))
     {
         directx11_release_all(directx11);
         renderer->backend = nullptr;
         return false;
     }
 
-    // FIT scales the game image by any amount, so it is filtered smoothly. It is always opaque,
-    // so its premultiplied and straight colors are the same.
-    if (directx11->has_game_target && directx11->scale_mode == RendererScaleMode::FIT)
-    {
-        directx11_find_texture(directx11, directx11->game_texture)->smooth = true;
-    }
-
-    log_info("DirectX 11 renderer initialized: game %dx%d%s, tearing %s",
+    log_info("DirectX 11 renderer initialized: game %dx%d%s, anti-aliasing %ux, tearing %s",
              directx11->game_width, directx11->game_height,
-             directx11->has_game_target ? " (fixed)" : " (window size)",
+             directx11->fixed_game_size ? " (fixed)" : " (window size)",
+             directx11->sample_count,
              directx11->tearing_supported ? "supported" : "not supported");
     return true;
 }
@@ -447,10 +459,19 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height)
 
     directx11->width = width;
     directx11->height = height;
-    if (!directx11->has_game_target)
+    if (directx11->fixed_game_size)
     {
-        directx11->game_width = width;
-        directx11->game_height = height;
+        return true;
+    }
+
+    directx11->game_width = width;
+    directx11->game_height = height;
+
+    // An anti-aliased game image follows the window, so it is made again at the new size.
+    if (directx11->has_game_target)
+    {
+        directx11_release_game_image(directx11);
+        return directx11_create_game_image(directx11);
     }
 
     return true;
@@ -1212,11 +1233,12 @@ bool renderer_capture_frame(RendererState* renderer,
         return false;
     }
 
-    // The frame is in the game texture with a fixed game resolution, otherwise the back buffer.
+    // The frame is in the game texture with an offscreen game image, otherwise the back buffer.
     ID3D11Texture2D* back_buffer = nullptr;
     HRESULT result = S_OK;
     if (directx11->has_game_target)
     {
+        directx11_resolve_game_image(directx11);
         back_buffer = directx11_find_texture(directx11, directx11->game_texture)->texture;
         back_buffer->AddRef();
     }
@@ -1279,6 +1301,7 @@ void renderer_end_frame(RendererState* renderer)
     RendererFrameStats game_stats = directx11->frame_stats;
     if (directx11->has_game_target)
     {
+        directx11_resolve_game_image(directx11);
         directx11_draw_game_to_window(directx11);
     }
     directx11->frame_stats = game_stats;
@@ -1853,11 +1876,112 @@ static bool directx11_create_target_texture(Directx11State* directx11,
     return true;
 }
 
+// Falls back to no anti-aliasing (with a warning) if the GPU can't do the requested count.
+static void directx11_check_sample_count(Directx11State* directx11)
+{
+    if (directx11->sample_count <= 1)
+    {
+        return;
+    }
+
+    UINT quality_levels = 0;
+    HRESULT result = directx11->device->CheckMultisampleQualityLevels(BACK_BUFFER_FORMAT,
+                                                                      directx11->sample_count,
+                                                                      &quality_levels);
+    if (FAILED(result) || quality_levels == 0)
+    {
+        log_warning("The GPU can't do %ux anti-aliasing; drawing without it",
+                    directx11->sample_count);
+        directx11->sample_count = 1;
+    }
+}
+
+// Creates the offscreen game image: the game texture (scaled into the window at the end of the
+// frame) and, with anti-aliasing, the multisampled image the game actually draws into.
+static bool directx11_create_game_image(Directx11State* directx11)
+{
+    if (!directx11_create_target_texture(directx11, directx11->game_width,
+                                         directx11->game_height, &directx11->game_texture))
+    {
+        return false;
+    }
+
+    // FIT scales the game image by any amount, so it is filtered smoothly. It is always opaque,
+    // so its premultiplied and straight colors are the same.
+    if (directx11->scale_mode == RendererScaleMode::FIT)
+    {
+        directx11_find_texture(directx11, directx11->game_texture)->smooth = true;
+    }
+
+    if (directx11->sample_count <= 1)
+    {
+        return true;
+    }
+
+    D3D11_TEXTURE2D_DESC description = {};
+    description.Width = (UINT)directx11->game_width;
+    description.Height = (UINT)directx11->game_height;
+    description.MipLevels = 1;
+    description.ArraySize = 1;
+    description.Format = BACK_BUFFER_FORMAT;
+    description.SampleDesc.Count = directx11->sample_count;
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    HRESULT result = directx11->device->CreateTexture2D(&description, nullptr,
+                                                        &directx11->msaa_texture);
+    if (SUCCEEDED(result))
+    {
+        result = directx11->device->CreateRenderTargetView(directx11->msaa_texture, nullptr,
+                                                           &directx11->msaa_target);
+    }
+
+    return directx11_check_result(directx11, result, "Creating the anti-aliased game image");
+}
+
+// Releases the game image so it can be made again at a new size.
+static void directx11_release_game_image(Directx11State* directx11)
+{
+    directx11->context->OMSetRenderTargets(0, nullptr, nullptr);
+    directx11_release((IUnknown**)&directx11->msaa_target);
+    directx11_release((IUnknown**)&directx11->msaa_texture);
+
+    Directx11Texture* entry = directx11_find_texture(directx11, directx11->game_texture);
+    if (entry)
+    {
+        directx11_release((IUnknown**)&entry->target_view);
+        directx11_release((IUnknown**)&entry->view);
+        directx11_release((IUnknown**)&entry->texture);
+        entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
+    }
+
+    directx11->game_texture = {};
+}
+
+// Averages the anti-aliased image's samples into the game texture. Nothing to do without
+// anti-aliasing.
+static void directx11_resolve_game_image(Directx11State* directx11)
+{
+    if (!directx11->msaa_texture)
+    {
+        return;
+    }
+
+    Directx11Texture* entry = directx11_find_texture(directx11, directx11->game_texture);
+    directx11->context->ResolveSubresource(entry->texture, 0, directx11->msaa_texture, 0,
+                                           BACK_BUFFER_FORMAT);
+}
+
 // The view draws go into: the current render target, else the game image (the game texture with
 // a fixed resolution, otherwise the back buffer).
 static ID3D11RenderTargetView* directx11_current_target_view(Directx11State* directx11)
 {
     RendererTextureHandle target = directx11->current_target;
+    if (target.value == 0 && directx11->msaa_target)
+    {
+        return directx11->msaa_target;
+    }
+
     if (target.value == 0 && directx11->has_game_target)
     {
         target = directx11->game_texture;
@@ -2458,6 +2582,8 @@ static void directx11_release_all(Directx11State* directx11)
     }
 
     directx11_log_debug_messages(directx11);
+    directx11_release((IUnknown**)&directx11->msaa_target);
+    directx11_release((IUnknown**)&directx11->msaa_texture);
     directx11_release((IUnknown**)&directx11->info_queue);
 
     for (Directx11GpuTimer& timer : directx11->gpu_timers)

@@ -93,6 +93,12 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 17: Anti-Aliasing (Opt-In)
+**Status:** Done.
+
+- `RendererDescription.multisample_count` (1 = off by default; 2, 4, 8). The game image becomes a multisampled render target resolved before scaling to the window and before frame capture; without a fixed game size it is remade on resize. An unsupported count falls back to off with a warning.
+- Tests: a turned square has no partly covered pixels without it and many with it, resize, fallback (129 checks). Measured on a triangle tip: 637 graded edge pixels at 8x against none.
+
 ## Goal 16: Meshes
 **Status:** Done.
 

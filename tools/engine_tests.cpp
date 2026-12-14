@@ -95,6 +95,13 @@ constexpr const char* SHADER_TEXTURE_SHADER = "obj/test-shaders/shader_texture.c
 constexpr uint16_t QUAD_INDICES[] = { 0, 1, 2, 0, 2, 3 };
 constexpr uint16_t BAD_INDICES[] = { 0, 1, 2, 0, 2, 9 };
 
+// Anti-aliasing tests: a white square turned an eighth of a turn, and how many samples to ask for.
+constexpr float EIGHTH_TURN = 0.785398163f;
+constexpr uint32_t ANTI_ALIASING_SAMPLES = 4;
+constexpr uint32_t IMPOSSIBLE_SAMPLES = 64;
+constexpr int32_t RESIZED_WINDOW = 48;
+constexpr uint32_t MIN_PARTIAL_PIXELS = 20;
+
 // The mask: white on the left keeps, black on the right cuts.
 constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
@@ -140,7 +147,16 @@ static void test_render_targets(TestRun* run, RendererState* renderer);
 static void test_smooth_textures(TestRun* run, RendererState* renderer);
 static void test_shader_textures(TestRun* run, RendererState* renderer);
 static void test_meshes(TestRun* run, RendererState* renderer);
-static void test_fit_scaling(TestRun* run, RendererState* renderer, const PlatformState& platform);
+static void test_fit_scaling(TestRun* run,
+                             RendererState* renderer,
+                             const PlatformState& platform);
+static uint32_t test_count_partial_pixels(RendererState* renderer);
+static bool test_restart_renderer(RendererState* renderer,
+                                  const PlatformState& platform,
+                                  uint32_t multisample_count);
+static void test_anti_aliasing(TestRun* run,
+                               RendererState* renderer,
+                               const PlatformState& platform);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
                                        RendererState* renderer,
@@ -191,6 +207,7 @@ int main()
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
+    test_anti_aliasing(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
 
@@ -1442,4 +1459,85 @@ static void test_meshes(TestRun* run, RendererState* renderer)
     renderer_end_frame(renderer);
     stats = renderer_get_frame_stats(*renderer);
     test_check(run, stats.quads == 0, "a mesh with an invalid texture draws nothing");
+}
+
+// Draws a white square turned an eighth of a turn on black and counts pixels that are neither
+// black nor white: the partly covered edge pixels anti-aliasing makes.
+static uint32_t test_count_partial_pixels(RendererState* renderer)
+{
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererTextureDescription white_description = { 1, 1, &WHITE_OPAQUE_PIXEL };
+    RendererTextureHandle white = renderer_create_texture(renderer, white_description);
+
+    RendererSprite turned = {};
+    turned.texture = white;
+    turned.rect = RendererRect{ 16, 16, 32, 32 };
+    turned.rotation = EIGHTH_TURN;
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_sprite(renderer, turned);
+    int32_t width = 0;
+    int32_t height = 0;
+    bool captured = renderer_capture_frame(renderer, pixels.data(), pixels.size(),
+                                           &width, &height);
+    renderer_end_frame(renderer);
+    renderer_destroy_texture(renderer, white);
+
+    uint32_t partial = 0;
+    for (int32_t index = 0; captured && index < width * height; ++index)
+    {
+        uint8_t value = pixels[index * RGBA_BYTES_PER_PIXEL];
+        if (value != 0 && value != CHANNEL_MAX)
+        {
+            partial += 1;
+        }
+    }
+
+    return partial;
+}
+
+static bool test_restart_renderer(RendererState* renderer,
+                                  const PlatformState& platform,
+                                  uint32_t multisample_count)
+{
+    renderer_shutdown(renderer);
+
+    RendererDescription description = {};
+    description.native_window = platform.window_handle;
+    description.width = WINDOW_SIZE;
+    description.height = WINDOW_SIZE;
+    description.multisample_count = multisample_count;
+    return renderer_init(renderer, description);
+}
+
+static void test_anti_aliasing(TestRun* run,
+                               RendererState* renderer,
+                               const PlatformState& platform)
+{
+    bool started = test_restart_renderer(renderer, platform, 1);
+    uint32_t partial_without = started ? test_count_partial_pixels(renderer) : 0;
+    test_check(run, started && partial_without == 0,
+               "without anti-aliasing, a turned square's edge pixels are all or nothing");
+
+    started = test_restart_renderer(renderer, platform, ANTI_ALIASING_SAMPLES);
+    uint32_t partial_with = started ? test_count_partial_pixels(renderer) : 0;
+    test_check(run, started && partial_with >= MIN_PARTIAL_PIXELS,
+               "with anti-aliasing, a turned square's edges are smoothed");
+
+    // The anti-aliased image follows the window when there is no fixed game size.
+    bool resized = started && renderer_resize(renderer, RESIZED_WINDOW, RESIZED_WINDOW);
+    int32_t game_width = 0;
+    int32_t game_height = 0;
+    if (resized)
+    {
+        renderer_get_game_size(*renderer, &game_width, &game_height);
+    }
+    test_check(run, resized && game_width == RESIZED_WINDOW && game_height == RESIZED_WINDOW &&
+                        test_count_partial_pixels(renderer) >= MIN_PARTIAL_PIXELS,
+               "an anti-aliased game image follows a window resize");
+
+    log_info("The next warning is expected: the test asks for more anti-aliasing than exists");
+    started = test_restart_renderer(renderer, platform, IMPOSSIBLE_SAMPLES);
+    test_check(run, started && test_count_partial_pixels(renderer) == 0,
+               "an impossible anti-aliasing count falls back to none");
 }
