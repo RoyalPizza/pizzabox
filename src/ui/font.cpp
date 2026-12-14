@@ -148,7 +148,7 @@ bool font_init(Font* font, RendererState* renderer)
     RendererTextureDescription description = {};
     description.width = (int32_t)FONT_ATLAS_WIDTH;
     description.height = (int32_t)FONT_ATLAS_HEIGHT;
-    description.rgba_pixels = pixels.data();
+    description.pixels = pixels.data();
 
     font->texture = renderer_create_texture(renderer, description);
     if (font->texture.value == 0)

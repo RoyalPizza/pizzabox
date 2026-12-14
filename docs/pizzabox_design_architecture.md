@@ -53,6 +53,7 @@ GameState (contains all systems)
 - Quad batch renderer (position + UV + color + texture slot). Up to 8 textures per batch; untextured shapes use a 1x1 white texture.
 - Texture regions (`renderer_draw_texture_region`) for atlases and sprite sheets.
 - Custom pixel shaders from HLSL files in `resources/shaders/`; changing shader or shader parameters starts a new batch.
+- Compressed textures (`RendererTextureDescription.format` BC1 / BC3 / BC7, with `mip_levels`): 1/8 or 1/4 the memory of RGBA8, immutable, sizes in multiples of 4, sRGB variants under gamma correction. The renderer only uploads them; compressing art needs an encoder tool (not chosen yet).
 - Updatable textures (`RendererTextureDescription.updatable`, `renderer_update_texture`): replace a region of pixels; quads drawn earlier in the frame keep the old pixels. Normal textures stay immutable.
 - Shapes (`renderer/shapes.hpp`): lines, rect outlines, filled circles and rings, built on the renderer's public calls (so every backend gets them), for debug views and simple shapes.
 - Meshes (`renderer_draw_mesh`): vertices (position, 0-1 texture coordinates, color) and triangle indices, textured or not; for skeletal animation, squash and stretch, ropes, terrain. Each triangle goes through the quad batch, so meshes batch and order with everything else.

@@ -115,6 +115,17 @@ constexpr uint8_t SRGB_HALF = 128;
 constexpr int32_t ROUNDING = 1;
 constexpr uint32_t WHITE_BLACK_ACROSS[] = { 0xffffffff, 0xff000000 };
 
+// Compressed texture tests use single 4x4 blocks built by hand. BC1: two 16-bit 5:6:5 colors
+// then 2-bit indices; equal colors and all-zero indices make a solid block.
+constexpr uint8_t BC1_RED_BLOCK[] = { 0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0 };
+constexpr int32_t BLOCK_PIXELS = 4;
+constexpr uint32_t BC7_BLOCK_BYTES = 16;
+constexpr uint32_t BC7_MODE_6_BITS = 7;
+constexpr uint32_t BC7_MODE_6 = 1u << 6;
+constexpr uint32_t BC7_CHANNEL_BITS = 7;
+constexpr uint32_t BC7_CHANNEL_MAX = 127;
+constexpr uint8_t NEARLY_ZERO = 2;
+
 // The mask: white on the left keeps, black on the right cuts.
 constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
@@ -163,6 +174,9 @@ static void test_meshes(TestRun* run, RendererState* renderer);
 static void test_shapes(TestRun* run, RendererState* renderer);
 static bool test_channel_near(uint8_t value, uint8_t wanted);
 static void test_texture_updates(TestRun* run, RendererState* renderer);
+static void test_write_bits(uint8_t* block, uint32_t* bit, uint32_t value, uint32_t count);
+static void test_bc7_solid_block(uint8_t* block, uint32_t red, uint32_t green, uint32_t blue);
+static void test_compressed_textures(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run,
                              RendererState* renderer,
                              const PlatformState& platform);
@@ -225,6 +239,7 @@ int main()
     test_meshes(&run, &renderer);
     test_shapes(&run, &renderer);
     test_texture_updates(&run, &renderer);
+    test_compressed_textures(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
@@ -255,7 +270,7 @@ static RendererTextureHandle test_create_texture(RendererState* renderer)
     RendererTextureDescription description = {};
     description.width = 1;
     description.height = 1;
-    description.rgba_pixels = &TEST_PIXEL;
+    description.pixels = &TEST_PIXEL;
     return renderer_create_texture(renderer, description);
 }
 
@@ -1768,4 +1783,90 @@ static void test_gamma_correct(TestRun* run,
     renderer_destroy_texture(renderer, target);
     renderer_destroy_texture(renderer, ramp);
     renderer_destroy_texture(renderer, across);
+}
+
+// Writes the low count bits of value into block from bit onward, lowest bit first (BC7's order).
+static void test_write_bits(uint8_t* block, uint32_t* bit, uint32_t value, uint32_t count)
+{
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        if ((value >> index) & 1u)
+        {
+            block[*bit / 8] |= (uint8_t)(1u << (*bit % 8));
+        }
+        *bit += 1;
+    }
+}
+
+// A solid opaque BC7 block in mode 6: two equal endpoints of 7-bit channels plus a shared low bit
+// (1 here, so 0 comes out as 1 of 255), and all indices 0 (the bits left at 0).
+static void test_bc7_solid_block(uint8_t* block, uint32_t red, uint32_t green, uint32_t blue)
+{
+    uint32_t bit = 0;
+    test_write_bits(block, &bit, BC7_MODE_6, BC7_MODE_6_BITS);
+    uint32_t channels[] = { red, green, blue, BC7_CHANNEL_MAX };
+    for (uint32_t channel : channels)
+    {
+        test_write_bits(block, &bit, channel, BC7_CHANNEL_BITS);
+        test_write_bits(block, &bit, channel, BC7_CHANNEL_BITS);
+    }
+    test_write_bits(block, &bit, 1, 1);
+    test_write_bits(block, &bit, 1, 1);
+}
+
+static void test_compressed_textures(TestRun* run, RendererState* renderer)
+{
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+
+    RendererTextureDescription bc1_description = { BLOCK_PIXELS, BLOCK_PIXELS, BC1_RED_BLOCK };
+    bc1_description.format = RendererTextureFormat::BC1;
+    RendererTextureHandle bc1 = renderer_create_texture(renderer, bc1_description);
+
+    // Two BC7 levels: red at 4x4, green at 2x2 (still one block).
+    uint8_t bc7_levels[2 * BC7_BLOCK_BYTES] = {};
+    test_bc7_solid_block(bc7_levels, BC7_CHANNEL_MAX, 0, 0);
+    test_bc7_solid_block(bc7_levels + BC7_BLOCK_BYTES, 0, BC7_CHANNEL_MAX, 0);
+    RendererTextureDescription bc7_description = { BLOCK_PIXELS, BLOCK_PIXELS, bc7_levels };
+    bc7_description.format = RendererTextureFormat::BC7;
+    bc7_description.filter = RendererTextureFilter::SMOOTH;
+    bc7_description.mip_levels = 2;
+    RendererTextureHandle bc7 = renderer_create_texture(renderer, bc7_description);
+    test_check(run, bc1.value != 0 && bc7.value != 0, "BC1 and BC7 textures create");
+
+    // BC1 and BC7 drawn a square big (top level); BC7 drawn 2x2 pixels (its second level).
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, bc1, test_square(0, 0));
+    renderer_draw_texture(renderer, bc7, test_square(1, 0));
+    renderer_draw_texture(renderer, bc7, RendererRect{ 0, 2 * SQUARE_SIZE, 2, 2 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    const uint8_t* bc7_big = pixels.data() + (SQUARE_CENTER * WINDOW_SIZE + (int32_t)SQUARE_SIZE +
+                                              SQUARE_CENTER) * RGBA_BYTES_PER_PIXEL;
+    const uint8_t* bc7_small = pixels.data() + (2 * (int32_t)SQUARE_SIZE * WINDOW_SIZE) *
+                                                   RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0,
+                                              TestColor{ CHANNEL_MAX, 0, 0 }),
+               "a BC1 block decodes to its color");
+    test_check(run, captured && bc7_big[0] == CHANNEL_MAX && bc7_big[1] <= NEARLY_ZERO &&
+                        bc7_big[2] <= NEARLY_ZERO,
+               "a BC7 block decodes to its color");
+    test_check(run, captured && bc7_small[1] >= CHANNEL_MAX - NEARLY_ZERO &&
+                        bc7_small[0] <= NEARLY_ZERO,
+               "a compressed texture's own mip levels are used when it is drawn small");
+
+    // Refusals: a size that isn't whole blocks, updatable, mip levels on RGBA8.
+    log_info("The next errors are expected: the test makes compressed textures that are refused");
+    RendererTextureDescription odd = bc1_description;
+    odd.width = BLOCK_PIXELS + 2;
+    RendererTextureDescription changing = bc1_description;
+    changing.updatable = true;
+    RendererTextureDescription plain_levels = { 2, 1, RED_GREEN_PIXELS };
+    plain_levels.mip_levels = 2;
+    test_check(run, renderer_create_texture(renderer, odd).value == 0 &&
+                        renderer_create_texture(renderer, changing).value == 0 &&
+                        renderer_create_texture(renderer, plain_levels).value == 0,
+               "bad compressed textures are refused");
+
+    renderer_destroy_texture(renderer, bc7);
+    renderer_destroy_texture(renderer, bc1);
 }

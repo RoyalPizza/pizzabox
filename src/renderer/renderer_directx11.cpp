@@ -69,6 +69,14 @@ constexpr uint32_t CHANNEL_MAX = 255;
 constexpr uint32_t CHANNEL_HALF = 127;
 constexpr uint32_t ALPHA_BYTE = 3;
 
+// Compressed textures are stored in 4x4-pixel blocks.
+constexpr uint32_t BLOCK_SIZE = 4;
+constexpr uint32_t BC1_BLOCK_BYTES = 8;
+constexpr uint32_t BC_LARGE_BLOCK_BYTES = 16;
+
+// 16384 pixels, the largest texture, halves to 1 in 15 levels.
+constexpr uint32_t MAX_MIP_LEVELS = 15;
+
 // The sRGB curve: a straight line near black, a 2.4 power above.
 constexpr float SRGB_LINEAR_LIMIT = 0.04045f;
 constexpr float SRGB_LINEAR_SLOPE = 12.92f;
@@ -329,6 +337,9 @@ static void directx11_upload_premultiplied(Directx11State* directx11,
                                            ID3D11Texture2D* texture,
                                            D3D11_BOX region,
                                            const void* rgba_pixels);
+static RendererTextureHandle directx11_create_compressed_texture(
+    Directx11State* directx11,
+    const RendererTextureDescription& description);
 static void directx11_flush_if_using(Directx11State* directx11, uint32_t texture_value);
 static bool directx11_create_target_texture(Directx11State* directx11,
                                            int32_t width,
@@ -426,7 +437,7 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     RendererTextureDescription white = {};
     white.width = 1;
     white.height = 1;
-    white.rgba_pixels = &WHITE_PIXEL;
+    white.pixels = &WHITE_PIXEL;
     directx11->white_texture = renderer_create_texture(renderer, white);
     if (directx11->white_texture.value == 0 ||
         (directx11->has_game_target && !directx11_create_game_image(directx11)))
@@ -790,9 +801,20 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
 
-    if (description.width <= 0 || description.height <= 0 || !description.rgba_pixels)
+    if (description.width <= 0 || description.height <= 0 || !description.pixels)
     {
         log_error("Texture description is empty");
+        return {};
+    }
+
+    if (description.format != RendererTextureFormat::RGBA8)
+    {
+        return directx11_create_compressed_texture(directx11, description);
+    }
+
+    if (description.mip_levels != 1)
+    {
+        log_error("Only compressed textures take mip levels; SMOOTH RGBA8 textures get theirs");
         return {};
     }
 
@@ -817,7 +839,7 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
     }
 
     D3D11_SUBRESOURCE_DATA initial_data = {};
-    initial_data.pSysMem = description.rgba_pixels;
+    initial_data.pSysMem = description.pixels;
     initial_data.SysMemPitch = (UINT)description.width * RGBA_BYTES_PER_PIXEL;
 
     // Reuse a freed slot before growing the table.
@@ -858,7 +880,7 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
         whole.bottom = (UINT)description.height;
         whole.back = 1;
         directx11_upload_premultiplied(directx11, texture->texture, whole,
-                                       description.rgba_pixels);
+                                       description.pixels);
         directx11->context->GenerateMips(texture->view);
     }
 
@@ -1892,6 +1914,116 @@ static void directx11_upload_premultiplied(Directx11State* directx11,
         box.bottom = box.top + rows;
         directx11->context->UpdateSubresource(texture, 0, &box, premultiply_scratch, row_bytes, 0);
     }
+}
+
+// Creates a texture from compressed blocks, with the mip levels given (compressed formats can't
+// have their mipmaps made by the GPU). Immutable: compressed textures can't be updated.
+static RendererTextureHandle directx11_create_compressed_texture(
+    Directx11State* directx11,
+    const RendererTextureDescription& description)
+{
+    bool srgb = directx11->gamma_correct;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t block_bytes = 0;
+    switch (description.format)
+    {
+        case RendererTextureFormat::RGBA8:
+            log_error("RGBA8 is not a compressed format");
+            return {};
+
+        case RendererTextureFormat::BC1:
+            format = srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+            block_bytes = BC1_BLOCK_BYTES;
+            break;
+
+        case RendererTextureFormat::BC3:
+            format = srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+            block_bytes = BC_LARGE_BLOCK_BYTES;
+            break;
+
+        case RendererTextureFormat::BC7:
+            format = srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+            block_bytes = BC_LARGE_BLOCK_BYTES;
+            break;
+    }
+
+    bool whole_blocks = description.width % BLOCK_SIZE == 0 &&
+                        description.height % BLOCK_SIZE == 0;
+    bool levels_fit = description.mip_levels >= 1 && description.mip_levels <= MAX_MIP_LEVELS;
+    if (!whole_blocks || !levels_fit || description.updatable)
+    {
+        log_error("A compressed texture needs a size in multiples of 4, 1 to %u mip levels, and "
+                  "can't be updatable (got %dx%d, %u levels)", MAX_MIP_LEVELS,
+                  description.width, description.height, description.mip_levels);
+        return {};
+    }
+
+    // Each level's blocks follow the previous level's; a level is never smaller than one block.
+    D3D11_SUBRESOURCE_DATA levels[MAX_MIP_LEVELS] = {};
+    const uint8_t* cursor = (const uint8_t*)description.pixels;
+    uint32_t level_width = (uint32_t)description.width;
+    uint32_t level_height = (uint32_t)description.height;
+    for (uint32_t level = 0; level < description.mip_levels; ++level)
+    {
+        uint32_t blocks_across = (level_width + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        uint32_t blocks_down = (level_height + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        levels[level].pSysMem = cursor;
+        levels[level].SysMemPitch = blocks_across * block_bytes;
+        cursor += (uint64_t)blocks_across * blocks_down * block_bytes;
+        level_width = level_width > 1 ? level_width / 2 : 1;
+        level_height = level_height > 1 ? level_height / 2 : 1;
+    }
+
+    uint32_t slot = 0;
+    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    {
+        slot += 1;
+    }
+
+    if (slot >= DIRECTX11_MAX_TEXTURES)
+    {
+        log_error("DirectX texture table is full (%u textures)", DIRECTX11_MAX_TEXTURES);
+        return {};
+    }
+
+    D3D11_TEXTURE2D_DESC texture_description = {};
+    texture_description.Width = (UINT)description.width;
+    texture_description.Height = (UINT)description.height;
+    texture_description.MipLevels = description.mip_levels;
+    texture_description.ArraySize = 1;
+    texture_description.Format = format;
+    texture_description.SampleDesc.Count = 1;
+    texture_description.Usage = D3D11_USAGE_IMMUTABLE;
+    texture_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    Directx11Texture* texture = directx11->textures + slot;
+    HRESULT result = directx11->device->CreateTexture2D(&texture_description, levels,
+                                                        &texture->texture);
+    if (SUCCEEDED(result))
+    {
+        result = directx11->device->CreateShaderResourceView(texture->texture, nullptr,
+                                                             &texture->view);
+    }
+
+    if (!directx11_check_result(directx11, result, "Creating a compressed texture"))
+    {
+        directx11_release((IUnknown**)&texture->view);
+        directx11_release((IUnknown**)&texture->texture);
+        return {};
+    }
+
+    texture->smooth = description.filter == RendererTextureFilter::SMOOTH;
+    texture->updatable = false;
+    texture->width = description.width;
+    texture->height = description.height;
+    if (slot == directx11->texture_count)
+    {
+        directx11->texture_count += 1;
+    }
+
+    RendererTextureHandle handle = {};
+    handle.value = (texture->generation << HANDLE_GENERATION_SHIFT) | (slot + 1);
+    return handle;
 }
 
 // Draws the open batch if it uses the texture (as a quad's texture or a shader texture), so

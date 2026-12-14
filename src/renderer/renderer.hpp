@@ -93,15 +93,41 @@ struct RendererShaderParameters
     float values[RENDERER_SHADER_PARAMETER_COUNT];
 };
 
+// How a texture's pixels are stored. The compressed formats take far less GPU memory; their
+// data comes from a compressing tool, in 4x4-pixel blocks.
+enum class RendererTextureFormat
+{
+    // 4 bytes a pixel: red, green, blue, alpha.
+    RGBA8,
+
+    // 8 bytes per 4x4 block (1/8 of RGBA8): opaque art, or alpha that is fully on or off.
+    BC1,
+
+    // 16 bytes per block (1/4): art with smooth alpha.
+    BC3,
+
+    // 16 bytes per block (1/4): the best quality, with or without alpha.
+    BC7,
+};
+
 struct RendererTextureDescription
 {
     int32_t width;
     int32_t height;
-    const void* rgba_pixels;
+
+    // RGBA8: width x height pixels, rows top to bottom. Compressed: the blocks of each of the
+    // mip_levels levels back to back, largest first.
+    const void* pixels;
     RendererTextureFilter filter = RendererTextureFilter::PIXEL;
+    RendererTextureFormat format = RendererTextureFormat::RGBA8;
+
+    // Compressed textures only: how many mipmap levels pixels holds (the GPU can't make them for
+    // compressed formats). Width and height must be multiples of 4. A SMOOTH compressed texture
+    // must hold premultiplied colors; the compressing tool does that.
+    uint32_t mip_levels = 1;
 
     // Whether renderer_update_texture may change its pixels later (a generated map, a paint
-    // canvas). Textures that never change are faster left at false.
+    // canvas). Textures that never change are faster left at false. Not for compressed textures.
     bool updatable = false;
 };
 

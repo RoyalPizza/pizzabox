@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 21: Compressed Textures (Renderer Side)
+**Status:** Done for the renderer; an encoder tool is still to be chosen.
+
+- `RendererTextureDescription.format`: RGBA8 (default), BC1, BC3, BC7, with `mip_levels` for precomputed mipmaps (the GPU can't build them for compressed formats). Field `rgba_pixels` renamed `pixels`. Compressed textures are immutable, sized in multiples of 4, and use the sRGB variants with gamma correction; SMOOTH ones must arrive premultiplied.
+- Tests: hand-built BC1 and BC7 (mode 6) blocks decode to their colors, a 2-level BC7 texture uses its second level when drawn small, bad descriptions are refused (153 checks).
+- Open: a build-time encoder (e.g. bc7enc_rdo or Microsoft's DirectXTex) to turn PNG art into BC7 for the pack. A dependency decision.
+
 ## Goal 20: Gamma-Correct Rendering (Opt-In)
 **Status:** Done.
 

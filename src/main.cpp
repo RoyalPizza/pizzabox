@@ -717,7 +717,7 @@ static RendererTextureHandle demo_create_circle_mask(RendererState* renderer)
     RendererTextureDescription description = {};
     description.width = MINIMAP_MASK_SIZE;
     description.height = MINIMAP_MASK_SIZE;
-    description.rgba_pixels = pixels;
+    description.pixels = pixels;
     description.filter = RendererTextureFilter::SMOOTH;
     return renderer_create_texture(renderer, description);
 }

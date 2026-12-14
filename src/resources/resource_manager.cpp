@@ -92,7 +92,7 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
     RendererTextureDescription texture_description = {};
     texture_description.width = width;
     texture_description.height = height;
-    texture_description.rgba_pixels = rgba_pixels;
+    texture_description.pixels = rgba_pixels;
 
     RendererTextureHandle handle = renderer_create_texture(manager->renderer,
                                                            texture_description);

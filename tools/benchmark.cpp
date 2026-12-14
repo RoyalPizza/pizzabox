@@ -233,7 +233,7 @@ static bool benchmark_create_textures(RendererState* renderer,
         RendererTextureDescription description = {};
         description.width = TEXTURE_SIZE;
         description.height = TEXTURE_SIZE;
-        description.rgba_pixels = pixels.data();
+        description.pixels = pixels.data();
 
         textures[texture_index] = renderer_create_texture(renderer, description);
         if (textures[texture_index].value == 0)
