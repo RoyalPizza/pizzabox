@@ -4,12 +4,17 @@
 
 // Each graphics API implements these functions in its own file (renderer_directx11.cpp).
 // The build script picks which file to compile.
+//
+// Drawing is batched: draw calls only record quads, and the renderer sends them to the GPU in as
+// few draws as possible. Quads are drawn in the order they were recorded. Coordinates are in
+// pixels, with (0, 0) at the top-left of the window.
 
 struct RendererDescription
 {
     void* native_window;
     int32_t width;
     int32_t height;
+    bool vsync;
 };
 
 struct RendererState
@@ -35,6 +40,7 @@ struct RendererColor
     float red;
     float green;
     float blue;
+    float alpha = 1.0f;
 };
 
 struct RendererRect
@@ -45,29 +51,59 @@ struct RendererRect
     float height;
 };
 
-// Creates the device and pipelines for the window. Returns false on failure.
+struct RendererPoint
+{
+    float x;
+    float y;
+};
+
+// Counts for the last finished frame, for profiling.
+struct RendererFrameStats
+{
+    uint32_t quads;
+    uint32_t draw_calls;
+};
+
+// Creates the device, swap chain and pipeline for the window. Returns false on failure.
 bool renderer_init(RendererState* renderer, const RendererDescription& description);
 
-// Clears the screen to clear_color.
+// Resizes the swap chain to the window's new client size. Returns false on failure.
+// Ignored when width or height is 0 (a minimized window).
+bool renderer_resize(RendererState* renderer, int32_t width, int32_t height);
+
+// Starts a frame and clears the screen to clear_color.
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
 
-// Draws the demo RGB triangle, rotated by angle_radians.
-void renderer_draw_rgb_triangle(RendererState* renderer, float angle_radians);
-
-// Draws a filled rectangle in pixel coordinates.
+// Draws a filled rectangle.
 void renderer_draw_rect(RendererState* renderer, RendererRect rect, RendererColor color);
+
+// Draws a triangle with a color per corner, blended across it. points and colors hold 3 each.
+void renderer_draw_triangle(RendererState* renderer,
+                            const RendererPoint* points,
+                            const RendererColor* colors);
 
 // Uploads RGBA pixels as a texture. Returns a handle with value 0 on failure.
 RendererTextureHandle renderer_create_texture(RendererState* renderer,
                                               const RendererTextureDescription& description);
 
-// Draws a texture stretched over rect, in pixel coordinates. Ignores invalid handles.
+// Draws a whole texture stretched over rect. Ignores invalid handles.
 void renderer_draw_texture(RendererState* renderer,
                            RendererTextureHandle texture,
                            RendererRect rect);
 
-// Presents the frame.
+// Draws the part of a texture inside source (in texture pixels) over rect, multiplied by
+// color. Ignores invalid handles.
+void renderer_draw_texture_region(RendererState* renderer,
+                                  RendererTextureHandle texture,
+                                  RendererRect rect,
+                                  RendererRect source,
+                                  RendererColor color);
+
+// Draws everything recorded this frame and presents it.
 void renderer_end_frame(RendererState* renderer);
+
+// Returns the counts for the last finished frame.
+RendererFrameStats renderer_get_frame_stats(const RendererState& renderer);
 
 // Releases everything the renderer created.
 void renderer_shutdown(RendererState* renderer);

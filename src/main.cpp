@@ -6,7 +6,9 @@
 #include "resources/resource_manager.hpp"
 #include "ui/font.hpp"
 
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 
 constexpr const char* WINDOW_TITLE = "pizzabox";
 constexpr int32_t WINDOW_WIDTH = 1280;
@@ -27,6 +29,19 @@ constexpr const char* SOUND_EFFECT_PATHS[SOUND_EFFECT_COUNT] = {
     "resources/audio/sfx_b.wav",
 };
 constexpr float SOUND_EFFECT_INTERVAL_SECONDS = 1.5f;
+
+// A long stall (a breakpoint, dragging the window) is clamped so the game doesn't try to catch
+// up on seconds of fixed steps at once.
+constexpr float MAX_FRAME_SECONDS = 0.25f;
+
+// The stats line in the top-left corner, refreshed a few times a second so it stays readable.
+constexpr float STATS_REFRESH_SECONDS = 0.25f;
+constexpr uint32_t STATS_TEXT_LENGTH = 96;
+constexpr float STATS_X = 8.0f;
+constexpr float STATS_Y = 8.0f;
+constexpr float STATS_SCALE = 2.0f;
+constexpr RendererColor STATS_COLOR = { 0.8f, 0.85f, 0.9f };
+constexpr double MILLISECONDS_PER_SECOND = 1000.0;
 
 struct DemoTexture
 {
@@ -50,6 +65,20 @@ constexpr DemoTexture DEMO_TEXTURES[DEMO_TEXTURE_COUNT] = {
     { "resources/textures/block_blue.ppm", { 928.0f, 220.0f, 192.0f, 192.0f } },
 };
 
+// The triangle's corners in pixels around its center, before rotation.
+constexpr uint32_t TRIANGLE_CORNERS = 3;
+constexpr RendererPoint DEMO_TRIANGLE_CENTER = { 640.0f, 360.0f };
+constexpr RendererPoint DEMO_TRIANGLE_POINTS[TRIANGLE_CORNERS] = {
+    { 0.0f, -200.0f },
+    { 350.0f, 160.0f },
+    { -350.0f, 160.0f },
+};
+constexpr RendererColor DEMO_TRIANGLE_COLORS[TRIANGLE_CORNERS] = {
+    { 1.0f, 0.0f, 0.0f },
+    { 0.0f, 1.0f, 0.0f },
+    { 0.0f, 0.35f, 1.0f },
+};
+
 constexpr DemoText DEMO_TEXTS[] = {
     { "HELLO WORLD", 112.0f, 72.0f, 8.0f, { 1.0f, 0.92f, 0.32f } },
     { "HELLO WORLD", 420.0f, 520.0f, 4.0f, { 0.38f, 0.86f, 1.0f } },
@@ -65,13 +94,25 @@ struct DemoAudio
     uint32_t next_effect;
 };
 
+struct DemoStats
+{
+    double seconds_until_refresh;
+    uint32_t frames_since_refresh;
+    double seconds_since_refresh;
+    char text[STATS_TEXT_LENGTH];
+};
+
 static void demo_load_textures(ResourceManager* resources, RendererTextureHandle* textures);
 static bool demo_load_sound(ResourceManager* resources, const char* path, AudioSound* sound);
 static bool demo_load_audio(ResourceManager* resources, DemoAudio* demo_audio);
 static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float delta_seconds);
+static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds);
 static void demo_draw(RendererState* renderer,
+                      const Font& font,
                       const GameState& game,
-                      const RendererTextureHandle* textures);
+                      float step_blend,
+                      const RendererTextureHandle* textures,
+                      const DemoStats& stats);
 
 int main()
 {
@@ -92,6 +133,7 @@ int main()
     renderer_description.native_window = platform.window_handle;
     renderer_description.width = platform.width;
     renderer_description.height = platform.height;
+    renderer_description.vsync = true;
 
     if (!renderer_init(&renderer, renderer_description))
     {
@@ -120,6 +162,12 @@ int main()
                           &renderer,
                           RESOURCE_PACK_PATH);
 
+    Font font = {};
+    if (!font_init(&font, &renderer))
+    {
+        log_warning("Text won't be drawn");
+    }
+
     RendererTextureHandle textures[DEMO_TEXTURE_COUNT] = {};
     demo_load_textures(&resources, textures);
 
@@ -131,16 +179,51 @@ int main()
                            audio_play_sound(&audio, demo_audio.music, true);
     }
 
-    while (!platform_should_quit(platform))
+    DemoStats stats = {};
+    float step_accumulator = 0.0f;
+
+    while (true)
     {
-        game_begin_frame(&game);
         platform_poll_events(&platform);
+        if (platform_should_quit(platform))
+        {
+            break;
+        }
+
+        // A minimized window has nothing to draw: sleep until a message arrives.
+        if (platform.width == 0 || platform.height == 0)
+        {
+            platform_wait_for_events(&platform);
+            platform_get_delta_seconds(&platform);
+            continue;
+        }
+
+        if (!renderer_resize(&renderer, platform.width, platform.height))
+        {
+            log_error("Stopping: the renderer could not resize");
+            break;
+        }
 
         float delta_seconds = platform_get_delta_seconds(&platform);
-        game_update(&game, delta_seconds);
-        demo_update_audio(&audio, &demo_audio, delta_seconds);
+        if (delta_seconds > MAX_FRAME_SECONDS)
+        {
+            delta_seconds = MAX_FRAME_SECONDS;
+        }
 
-        demo_draw(&renderer, game, textures);
+        // Game logic runs in fixed steps; drawing blends between the last two steps.
+        game_begin_frame(&game);
+        step_accumulator += delta_seconds;
+        while (step_accumulator >= GAME_STEP_SECONDS)
+        {
+            game_update(&game);
+            step_accumulator -= GAME_STEP_SECONDS;
+        }
+
+        demo_update_audio(&audio, &demo_audio, delta_seconds);
+        demo_update_stats(&stats, renderer, delta_seconds);
+
+        float step_blend = step_accumulator / GAME_STEP_SECONDS;
+        demo_draw(&renderer, font, game, step_blend, textures, stats);
     }
 
     audio_shutdown(&audio);
@@ -226,12 +309,51 @@ static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float 
     }
 }
 
+static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds)
+{
+    stats->frames_since_refresh += 1;
+    stats->seconds_since_refresh += seconds;
+    stats->seconds_until_refresh -= seconds;
+
+    if (stats->seconds_until_refresh > 0.0)
+    {
+        return;
+    }
+
+    double average_seconds = stats->seconds_since_refresh / (double)stats->frames_since_refresh;
+    RendererFrameStats frame = renderer_get_frame_stats(renderer);
+    snprintf(stats->text, sizeof(stats->text), "%.0f FPS  %.2f MS  %u QUADS  %u DRAWS",
+             1.0 / average_seconds, average_seconds * MILLISECONDS_PER_SECOND,
+             frame.quads, frame.draw_calls);
+
+    stats->frames_since_refresh = 0;
+    stats->seconds_since_refresh = 0.0;
+    stats->seconds_until_refresh = STATS_REFRESH_SECONDS;
+}
+
 static void demo_draw(RendererState* renderer,
+                      const Font& font,
                       const GameState& game,
-                      const RendererTextureHandle* textures)
+                      float step_blend,
+                      const RendererTextureHandle* textures,
+                      const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
-    renderer_draw_rgb_triangle(renderer, game.triangle_angle_radians);
+
+    float previous = game.previous_triangle_angle_radians;
+    float angle = previous + (game.triangle_angle_radians - previous) * step_blend;
+    float cosine = cosf(angle);
+    float sine = sinf(angle);
+
+    RendererPoint points[TRIANGLE_CORNERS] = {};
+    for (uint32_t index = 0; index < TRIANGLE_CORNERS; ++index)
+    {
+        RendererPoint corner = DEMO_TRIANGLE_POINTS[index];
+        points[index].x = DEMO_TRIANGLE_CENTER.x + corner.x * cosine - corner.y * sine;
+        points[index].y = DEMO_TRIANGLE_CENTER.y + corner.x * sine + corner.y * cosine;
+    }
+
+    renderer_draw_triangle(renderer, points, DEMO_TRIANGLE_COLORS);
 
     for (uint32_t index = 0; index < DEMO_TEXTURE_COUNT; ++index)
     {
@@ -240,8 +362,10 @@ static void demo_draw(RendererState* renderer,
 
     for (const DemoText& text : DEMO_TEXTS)
     {
-        font_draw_text(renderer, text.text, text.x, text.y, text.scale, text.color);
+        font_draw_text(renderer, font, text.text, text.x, text.y, text.scale, text.color);
     }
+
+    font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
 
     renderer_end_frame(renderer);
 }

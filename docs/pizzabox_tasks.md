@@ -63,6 +63,25 @@
 - Update the "Build with CMake" rule at the top of this file and the CMake mention in `docs/pizzabox_design_architecture.md`.
 - **End Result**: `build.bat` produces the same `bin/pizzabox.exe` and `data.pak` as the CMake build, with no CMake in the repo.
 
+## Goal 7: Renderer Performance
+**Status:** Done. Measured with `bin/benchmark.exe` (Release, vsync off, RTX 4060 laptop).
+
+- Quad batcher: every draw writes 4 vertices straight into a mapped GPU ring buffer; one `DrawIndexed` per batch of up to 16384 quads and 8 textures. Rects, sprites, text and triangles share one shader and one batch.
+- Font atlas: one quad per character instead of one per font pixel. Full 5x7 set (space to `_`).
+- Picks the high-performance GPU on laptops with two GPUs (it was using the integrated one).
+- Flip-model swap chain with tearing when vsync is off; waitable swap chain with frame latency 2.
+- Window resize and minimize handled; the loop sleeps while minimized.
+- Fixed 60 Hz game step with interpolation; on-screen FPS / quads / draws line.
+- D3D debug layer messages go to the log in Debug builds.
+- Release builds use `/GL` + `/LTCG`.
+
+| Scene | Before | After |
+| --- | --- | --- |
+| rects 10k | 7.49 ms | 0.31 ms |
+| rects 100k | 72.3 ms | 0.94 ms |
+| sprites 100k | 87.2 ms | 0.94 ms |
+| text 20k chars | 198.8 ms | 0.33 ms |
+
 ## Future Goals
 - Tilemap + collision
 - Overworld movement + encounters

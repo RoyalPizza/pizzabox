@@ -50,8 +50,8 @@ GameState (contains all systems)
 - High-resolution timing.
 
 ### Renderer System (DirectX 11)
-- Minimal quad batch renderer (position + UV + color).
-- Texture atlasing support planned.
+- Quad batch renderer (position + UV + color + texture slot). Up to 8 textures per batch; untextured shapes use a 1x1 white texture.
+- Texture regions (`renderer_draw_texture_region`) for atlases and sprite sheets.
 - Camera (orthographic).
 
 ### Memory Allocator
@@ -84,7 +84,7 @@ GameState (contains all systems)
 ### UI Framework
 - Lightweight immediate-mode custom UI for in-game.
 - Dear ImGui for editor tools only.
-- Current text slice uses a small 5x7 bitmap font renderer with scale and color.
+- Current text uses a built-in 5x7 bitmap font baked into an atlas texture at startup.
 
 ### Audio System
 - Current backend uses XAudio2 behind `audio.hpp`; miniaudio can replace the backend when that dependency is added.

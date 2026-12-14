@@ -30,6 +30,9 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
 // Handles all pending window messages.
 void platform_poll_events(PlatformState* platform);
 
+// Sleeps until the next window message arrives. Use while there is nothing to draw.
+void platform_wait_for_events(PlatformState* platform);
+
 // Returns true once the window has been closed.
 bool platform_should_quit(const PlatformState& platform);
 

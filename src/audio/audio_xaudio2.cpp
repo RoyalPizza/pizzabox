@@ -20,6 +20,8 @@ constexpr uint64_t WAV_FMT_SAMPLE_RATE_OFFSET = 4;
 constexpr uint64_t WAV_FMT_BITS_PER_SAMPLE_OFFSET = 14;
 constexpr uint32_t BITS_PER_BYTE = 8;
 
+static AudioVoice* audio_choose_voice(AudioManager* audio);
+static bool audio_create_voice(AudioManager* audio, AudioVoice* slot, const AudioSound& sound);
 static uint16_t audio_read_u16(const uint8_t* data);
 static uint32_t audio_read_u32(const uint8_t* data);
 static void audio_read_format(AudioSound* sound,
@@ -67,10 +69,10 @@ void audio_shutdown(AudioManager* audio)
 {
     for (uint32_t index = 0; index < AUDIO_MAX_VOICES; ++index)
     {
-        if (audio->voices[index])
+        if (audio->voices[index].voice)
         {
-            audio->voices[index]->DestroyVoice();
-            audio->voices[index] = nullptr;
+            audio->voices[index].voice->DestroyVoice();
+            audio->voices[index] = {};
         }
     }
 
@@ -163,15 +165,104 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
         return false;
     }
 
-    uint32_t voice_index = audio->next_voice % AUDIO_MAX_VOICES;
-    audio->next_voice += 1;
-
-    if (audio->voices[voice_index])
+    AudioVoice* slot = audio_choose_voice(audio);
+    if (!slot)
     {
-        audio->voices[voice_index]->DestroyVoice();
-        audio->voices[voice_index] = nullptr;
+        log_error("Can't play sound: every voice is playing a looping sound");
+        return false;
     }
 
+    // A voice can only play the format it was created with; otherwise make a new one.
+    bool same_format = slot->channels == sound.channels &&
+                       slot->samples_per_second == sound.samples_per_second &&
+                       slot->bits_per_sample == sound.bits_per_sample;
+
+    if (slot->voice && !same_format)
+    {
+        slot->voice->DestroyVoice();
+        *slot = {};
+    }
+
+    if (!slot->voice && !audio_create_voice(audio, slot, sound))
+    {
+        return false;
+    }
+
+    // The voice may still be playing a sound that is being cut off.
+    slot->voice->Stop(0);
+    slot->voice->FlushSourceBuffers();
+
+    XAUDIO2_BUFFER buffer = {};
+    buffer.AudioBytes = sound.sample_data_size;
+    buffer.pAudioData = sound.sample_data;
+    buffer.Flags = XAUDIO2_END_OF_STREAM;
+    buffer.LoopCount = loop ? XAUDIO2_LOOP_INFINITE : 0;
+
+    HRESULT result = slot->voice->SubmitSourceBuffer(&buffer);
+    if (SUCCEEDED(result))
+    {
+        result = slot->voice->Start(0);
+    }
+
+    if (FAILED(result))
+    {
+        log_error("Starting a voice failed (0x%08lx)", (unsigned long)result);
+        return false;
+    }
+
+    audio->play_count += 1;
+    slot->looping = loop;
+    slot->play_order = audio->play_count;
+    return true;
+}
+
+// Picks the voice for a new sound: a finished one, then an unused slot, then the oldest one-shot
+// sound still playing. Returns nullptr if every voice is looping.
+static AudioVoice* audio_choose_voice(AudioManager* audio)
+{
+    AudioVoice* empty = nullptr;
+    AudioVoice* oldest = nullptr;
+
+    for (AudioVoice& slot : audio->voices)
+    {
+        if (!slot.voice)
+        {
+            if (!empty)
+            {
+                empty = &slot;
+            }
+            continue;
+        }
+
+        if (slot.looping)
+        {
+            continue;
+        }
+
+        XAUDIO2_VOICE_STATE state = {};
+        slot.voice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        if (state.BuffersQueued == 0)
+        {
+            return &slot;
+        }
+
+        if (!oldest || slot.play_order < oldest->play_order)
+        {
+            oldest = &slot;
+        }
+    }
+
+    if (empty)
+    {
+        return empty;
+    }
+
+    return oldest;
+}
+
+// Creates the voice in slot for sound's format. Returns false and logs on failure.
+static bool audio_create_voice(AudioManager* audio, AudioVoice* slot, const AudioSound& sound)
+{
     WAVEFORMATEX format = {};
     format.wFormatTag = WAVE_FORMAT_PCM;
     format.nChannels = sound.channels;
@@ -180,34 +271,17 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
     format.nBlockAlign = (WORD)((format.nChannels * format.wBitsPerSample) / BITS_PER_BYTE);
     format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
 
-    IXAudio2SourceVoice* voice = nullptr;
-    HRESULT result = audio->engine->CreateSourceVoice(&voice, &format);
+    HRESULT result = audio->engine->CreateSourceVoice(&slot->voice, &format);
     if (FAILED(result))
     {
         log_error("CreateSourceVoice failed (0x%08lx)", (unsigned long)result);
+        *slot = {};
         return false;
     }
 
-    XAUDIO2_BUFFER buffer = {};
-    buffer.AudioBytes = sound.sample_data_size;
-    buffer.pAudioData = sound.sample_data;
-    buffer.Flags = loop ? 0 : XAUDIO2_END_OF_STREAM;
-    buffer.LoopCount = loop ? XAUDIO2_LOOP_INFINITE : 0;
-
-    result = voice->SubmitSourceBuffer(&buffer);
-    if (SUCCEEDED(result))
-    {
-        result = voice->Start(0);
-    }
-
-    if (FAILED(result))
-    {
-        voice->DestroyVoice();
-        log_error("Starting a voice failed (0x%08lx)", (unsigned long)result);
-        return false;
-    }
-
-    audio->voices[voice_index] = voice;
+    slot->channels = sound.channels;
+    slot->samples_per_second = sound.samples_per_second;
+    slot->bits_per_sample = sound.bits_per_sample;
     return true;
 }
 

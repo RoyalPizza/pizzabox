@@ -100,6 +100,16 @@ void platform_poll_events(PlatformState* platform)
     }
 }
 
+void platform_wait_for_events(PlatformState* platform)
+{
+    if (!WaitMessage())
+    {
+        log_warning("WaitMessage failed (%lu)", GetLastError());
+    }
+
+    platform_poll_events(platform);
+}
+
 bool platform_should_quit(const PlatformState& platform)
 {
     return platform.quit_requested;

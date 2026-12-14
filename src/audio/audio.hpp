@@ -17,13 +17,25 @@ struct AudioSound
     uint16_t bits_per_sample;
 };
 
+// One playback slot. A finished voice is kept and reused for the next sound with its format,
+// because creating voices is slow.
+struct AudioVoice
+{
+    IXAudio2SourceVoice* voice;
+    uint16_t channels;
+    uint32_t samples_per_second;
+    uint16_t bits_per_sample;
+    bool looping;
+    uint64_t play_order;
+};
+
 struct AudioManager
 {
     bool com_initialized;
     IXAudio2* engine;
     IXAudio2MasteringVoice* mastering_voice;
-    IXAudio2SourceVoice* voices[AUDIO_MAX_VOICES];
-    uint32_t next_voice;
+    AudioVoice voices[AUDIO_MAX_VOICES];
+    uint64_t play_count;
 };
 
 // Starts the audio device. Returns false and logs an error if it can't be started.
@@ -37,5 +49,7 @@ void audio_shutdown(AudioManager* audio);
 // Returns false and logs an error if the data isn't a PCM WAV.
 bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_data_size);
 
-// Plays sound on the next voice, replacing the oldest one. Returns false and logs on failure.
+// Plays sound on a free voice. When every voice is busy, the oldest one-shot sound is cut off;
+// looping sounds are never cut off. Returns false and logs on failure, or if every voice is
+// looping.
 bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop);

@@ -4,6 +4,9 @@
 
 #include <stdint.h>
 
+// Game logic advances in fixed steps of this length (60 per second), whatever the frame rate.
+constexpr float GAME_STEP_SECONDS = 1.0f / 60.0f;
+
 struct GameMemorySizes
 {
     uint64_t permanent_arena_size;
@@ -18,6 +21,7 @@ struct GameState
     Arena level_arena;
     float elapsed_seconds;
     float triangle_angle_radians;
+    float previous_triangle_angle_radians;
 };
 
 // Creates the game's arenas. Returns false if any arena can't be reserved.
@@ -29,5 +33,5 @@ void game_shutdown(GameState* game);
 // Starts a frame: clears the frame arena.
 void game_begin_frame(GameState* game);
 
-// Advances the game by delta_seconds.
-void game_update(GameState* game, float delta_seconds);
+// Advances the game by one fixed step of GAME_STEP_SECONDS.
+void game_update(GameState* game);

@@ -1,0 +1,360 @@
+#include "core/log.hpp"
+#include "platform/platform.hpp"
+#include "renderer/renderer.hpp"
+#include "ui/font.hpp"
+
+#include <stdint.h>
+
+#include <algorithm>
+#include <array>
+
+// Draws a series of heavy scenes with vsync off and prints frame times for each.
+// Usage: benchmark
+
+constexpr const char* WINDOW_TITLE = "pizzabox benchmark";
+constexpr int32_t WINDOW_WIDTH = 1280;
+constexpr int32_t WINDOW_HEIGHT = 720;
+
+// Laptop GPUs can stall for half a second while they ramp up to a heavier load, so each case
+// warms up for a while before it is measured.
+constexpr double WARMUP_SECONDS = 1.0;
+constexpr uint32_t MAX_MEASURED_FRAMES = 600;
+constexpr uint32_t MIN_MEASURED_FRAMES = 10;
+constexpr double MEASURE_SECONDS = 3.0;
+constexpr double PERCENTILE_99 = 0.99;
+constexpr double MILLISECONDS_PER_SECOND = 1000.0;
+
+constexpr uint32_t TEXTURE_COUNT = 3;
+constexpr int32_t TEXTURE_SIZE = 16;
+constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
+constexpr uint8_t CHANNEL_MAX = 255;
+constexpr uint8_t CHANNEL_DARK = 96;
+constexpr float SPRITE_SIZE = 16.0f;
+constexpr float TEXT_SCALE = 2.0f;
+constexpr uint32_t TEXT_LINE_HEIGHT = 16;
+constexpr uint32_t TEXT_RANGE_X = 640;
+constexpr RendererColor TEXT_COLOR = { 1.0f, 0.92f, 0.32f };
+constexpr uint32_t RECT_SHADE_COUNT = 7;
+constexpr const char* TEXT_LINE = "HELLO WORLD HELLO WORLD HELLO WORLD HELLO WORLD ";
+constexpr uint32_t TEXT_LINE_LENGTH = 48;
+
+// Large primes spread the sprites over the screen without visible patterns.
+constexpr uint32_t SCATTER_PRIME_X = 7919;
+constexpr uint32_t SCATTER_PRIME_Y = 104729;
+
+constexpr RendererColor CLEAR_COLOR = { 0.05f, 0.06f, 0.08f };
+
+enum class BenchmarkScene
+{
+    RECTS,
+    SPRITES_ONE_TEXTURE,
+    SPRITES_MIXED_TEXTURES,
+    TEXT,
+};
+
+struct BenchmarkCase
+{
+    const char* name;
+    BenchmarkScene scene;
+    uint32_t count;
+};
+
+constexpr BenchmarkCase BENCHMARK_CASES[] = {
+    { "rects 1k", BenchmarkScene::RECTS, 1000 },
+    { "rects 10k", BenchmarkScene::RECTS, 10000 },
+    { "rects 100k", BenchmarkScene::RECTS, 100000 },
+    { "sprites 10k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 10000 },
+    { "sprites 100k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 100000 },
+    { "sprites 10k, 3 textures mixed", BenchmarkScene::SPRITES_MIXED_TEXTURES, 10000 },
+    { "text 2k chars", BenchmarkScene::TEXT, 2000 },
+    { "text 20k chars", BenchmarkScene::TEXT, 20000 },
+};
+
+struct BenchmarkResult
+{
+    uint32_t frames;
+    RendererFrameStats renderer_stats;
+    double average_milliseconds;
+    double percentile_99_milliseconds;
+    double record_milliseconds;
+    double max_milliseconds;
+    double max_record_milliseconds;
+    uint32_t max_frame;
+};
+
+static bool benchmark_create_textures(RendererState* renderer, RendererTextureHandle* textures);
+static void benchmark_draw_scene(RendererState* renderer,
+                                 const Font& font,
+                                 const BenchmarkCase& benchmark_case,
+                                 const RendererTextureHandle* textures,
+                                 uint32_t frame);
+static bool benchmark_run_case(PlatformState* platform,
+                               RendererState* renderer,
+                               const Font& font,
+                               const BenchmarkCase& benchmark_case,
+                               const RendererTextureHandle* textures,
+                               BenchmarkResult* result);
+static RendererRect benchmark_scatter_rect(uint32_t index, uint32_t frame, float size);
+
+int main()
+{
+    PlatformState platform = {};
+    PlatformDescription platform_description = {};
+    platform_description.title = WINDOW_TITLE;
+    platform_description.width = WINDOW_WIDTH;
+    platform_description.height = WINDOW_HEIGHT;
+
+    if (!platform_init(&platform, platform_description))
+    {
+        log_error("Platform initialization failed");
+        return 1;
+    }
+
+    RendererState renderer = {};
+    RendererDescription renderer_description = {};
+    renderer_description.native_window = platform.window_handle;
+    renderer_description.width = platform.width;
+    renderer_description.height = platform.height;
+    renderer_description.vsync = false;
+
+    if (!renderer_init(&renderer, renderer_description))
+    {
+        log_error("Renderer initialization failed");
+        platform_shutdown(&platform);
+        return 1;
+    }
+
+    RendererTextureHandle textures[TEXTURE_COUNT] = {};
+    if (!benchmark_create_textures(&renderer, textures))
+    {
+        renderer_shutdown(&renderer);
+        platform_shutdown(&platform);
+        return 1;
+    }
+
+    Font font = {};
+    if (!font_init(&font, &renderer))
+    {
+        renderer_shutdown(&renderer);
+        platform_shutdown(&platform);
+        return 1;
+    }
+
+    int exit_code = 0;
+    for (const BenchmarkCase& benchmark_case : BENCHMARK_CASES)
+    {
+        BenchmarkResult result = {};
+        if (!benchmark_run_case(&platform, &renderer, font, benchmark_case, textures, &result))
+        {
+            log_error("Benchmark stopped: the window was closed");
+            exit_code = 1;
+            break;
+        }
+
+        double frames_per_second = MILLISECONDS_PER_SECOND / result.average_milliseconds;
+        log_output("%-30s avg %6.3f  p99 %6.3f  max %7.3f (frame %3u)  record %6.3f max %7.3f ms  "
+                   "%7.1f fps  %6u quads %3u draws",
+                   benchmark_case.name,
+                   result.average_milliseconds,
+                   result.percentile_99_milliseconds,
+                   result.max_milliseconds,
+                   result.max_frame,
+                   result.record_milliseconds,
+                   result.max_record_milliseconds,
+                   frames_per_second,
+                   result.renderer_stats.quads,
+                   result.renderer_stats.draw_calls);
+    }
+
+    renderer_shutdown(&renderer);
+    platform_shutdown(&platform);
+    return exit_code;
+}
+
+static bool benchmark_create_textures(RendererState* renderer, RendererTextureHandle* textures)
+{
+    constexpr RendererColor TEXTURE_TINTS[TEXTURE_COUNT] = {
+        { 1.0f, 0.3f, 0.3f },
+        { 0.3f, 1.0f, 0.3f },
+        { 0.3f, 0.3f, 1.0f },
+    };
+
+    std::array<uint8_t, TEXTURE_SIZE * TEXTURE_SIZE * RGBA_BYTES_PER_PIXEL> pixels = {};
+
+    for (uint32_t texture_index = 0; texture_index < TEXTURE_COUNT; ++texture_index)
+    {
+        RendererColor tint = TEXTURE_TINTS[texture_index];
+
+        for (int32_t y = 0; y < TEXTURE_SIZE; ++y)
+        {
+            for (int32_t x = 0; x < TEXTURE_SIZE; ++x)
+            {
+                // A checkerboard of 4x4 cells, so sampling mistakes are visible.
+                bool light = ((x / 4) + (y / 4)) % 2 == 0;
+                uint8_t level = light ? CHANNEL_MAX : CHANNEL_DARK;
+                uint8_t* pixel = &pixels[(y * TEXTURE_SIZE + x) * RGBA_BYTES_PER_PIXEL];
+                pixel[0] = (uint8_t)(level * tint.red);
+                pixel[1] = (uint8_t)(level * tint.green);
+                pixel[2] = (uint8_t)(level * tint.blue);
+                pixel[3] = CHANNEL_MAX;
+            }
+        }
+
+        RendererTextureDescription description = {};
+        description.width = TEXTURE_SIZE;
+        description.height = TEXTURE_SIZE;
+        description.rgba_pixels = pixels.data();
+
+        textures[texture_index] = renderer_create_texture(renderer, description);
+        if (textures[texture_index].value == 0)
+        {
+            log_error("Benchmark texture %u could not be created", texture_index);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static void benchmark_draw_scene(RendererState* renderer,
+                                 const Font& font,
+                                 const BenchmarkCase& benchmark_case,
+                                 const RendererTextureHandle* textures,
+                                 uint32_t frame)
+{
+    switch (benchmark_case.scene)
+    {
+        case BenchmarkScene::RECTS:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                float shade = (float)(index % RECT_SHADE_COUNT) / (float)RECT_SHADE_COUNT;
+                RendererColor color = { shade, 0.6f, 0.9f };
+                renderer_draw_rect(renderer, rect, color);
+            }
+            break;
+
+        case BenchmarkScene::SPRITES_ONE_TEXTURE:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                renderer_draw_texture(renderer, textures[0], rect);
+            }
+            break;
+
+        case BenchmarkScene::SPRITES_MIXED_TEXTURES:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                renderer_draw_texture(renderer, textures[index % TEXTURE_COUNT], rect);
+            }
+            break;
+
+        case BenchmarkScene::TEXT:
+        {
+            uint32_t line_count = benchmark_case.count / TEXT_LINE_LENGTH;
+            for (uint32_t line = 0; line < line_count; ++line)
+            {
+                uint32_t line_top = line * TEXT_LINE_HEIGHT;
+                float x = (float)((line * SCATTER_PRIME_X + frame) % TEXT_RANGE_X);
+                float y = (float)(line_top % (uint32_t)WINDOW_HEIGHT);
+                font_draw_text(renderer, font, TEXT_LINE, x, y, TEXT_SCALE, TEXT_COLOR);
+            }
+            break;
+        }
+    }
+}
+
+static bool benchmark_run_case(PlatformState* platform,
+                               RendererState* renderer,
+                               const Font& font,
+                               const BenchmarkCase& benchmark_case,
+                               const RendererTextureHandle* textures,
+                               BenchmarkResult* result)
+{
+    std::array<double, MAX_MEASURED_FRAMES> frame_milliseconds = {};
+    uint32_t measured_frames = 0;
+    double record_total = 0.0;
+    double max_record = 0.0;
+    double warmup_end = platform_get_seconds(*platform) + WARMUP_SECONDS;
+    double measure_start = 0.0;
+
+    for (uint32_t frame = 0; measured_frames < MAX_MEASURED_FRAMES; ++frame)
+    {
+        platform_poll_events(platform);
+        if (platform_should_quit(*platform))
+        {
+            return false;
+        }
+
+        double frame_start = platform_get_seconds(*platform);
+
+        renderer_begin_frame(renderer, CLEAR_COLOR);
+        benchmark_draw_scene(renderer, font, benchmark_case, textures, frame);
+        double recorded = platform_get_seconds(*platform);
+        renderer_end_frame(renderer);
+
+        double frame_end = platform_get_seconds(*platform);
+
+        if (frame_end < warmup_end)
+        {
+            measure_start = frame_end;
+            continue;
+        }
+
+        frame_milliseconds[measured_frames] = (frame_end - frame_start) * MILLISECONDS_PER_SECOND;
+        double record_milliseconds = (recorded - frame_start) * MILLISECONDS_PER_SECOND;
+        record_total += record_milliseconds;
+        if (record_milliseconds > max_record)
+        {
+            max_record = record_milliseconds;
+        }
+        measured_frames += 1;
+
+        bool enough_time = frame_end - measure_start >= MEASURE_SECONDS;
+        if (enough_time && measured_frames >= MIN_MEASURED_FRAMES)
+        {
+            break;
+        }
+    }
+
+    double total = 0.0;
+    for (uint32_t index = 0; index < measured_frames; ++index)
+    {
+        total += frame_milliseconds[index];
+    }
+
+    result->max_milliseconds = 0.0;
+    for (uint32_t index = 0; index < measured_frames; ++index)
+    {
+        if (frame_milliseconds[index] > result->max_milliseconds)
+        {
+            result->max_milliseconds = frame_milliseconds[index];
+            result->max_frame = index;
+        }
+    }
+
+    std::sort(frame_milliseconds.begin(), frame_milliseconds.begin() + measured_frames);
+    uint32_t percentile_index = (uint32_t)((double)(measured_frames - 1) * PERCENTILE_99);
+
+    result->frames = measured_frames;
+    result->renderer_stats = renderer_get_frame_stats(*renderer);
+    result->average_milliseconds = total / (double)measured_frames;
+    result->record_milliseconds = record_total / (double)measured_frames;
+    result->max_record_milliseconds = max_record;
+    result->percentile_99_milliseconds = frame_milliseconds[percentile_index];
+    return true;
+}
+
+static RendererRect benchmark_scatter_rect(uint32_t index, uint32_t frame, float size)
+{
+    uint32_t range_x = (uint32_t)WINDOW_WIDTH - (uint32_t)size;
+    uint32_t range_y = (uint32_t)WINDOW_HEIGHT - (uint32_t)size;
+
+    RendererRect rect = {};
+    rect.x = (float)((index * SCATTER_PRIME_X + frame) % range_x);
+    rect.y = (float)((index * SCATTER_PRIME_Y + frame / 2) % range_y);
+    rect.width = size;
+    rect.height = size;
+    return rect;
+}
