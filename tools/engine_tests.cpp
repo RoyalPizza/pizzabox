@@ -120,6 +120,12 @@ constexpr float TEST_CHAOS_SPAN = 96.0f;
 constexpr float TEST_CHAOS_FAR = 1.0e7f;
 constexpr int32_t TEST_CHAOS_MIN_WINDOW = 16;
 constexpr int32_t TEST_CHAOS_MAX_WINDOW = 200;
+
+// Reading the window's own pixels (what the player sees, not the game image): PrintWindow with
+// PW_RENDERFULLCONTENT copies Direct3D content too.
+constexpr UINT TEST_PRINT_FULL_CONTENT = 0x2;
+constexpr uint32_t TEST_WINDOW_FRAMES = 4;
+constexpr uint32_t TEST_MIN_RED_PERCENT = 25;
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -330,6 +336,7 @@ static bool test_red_rect_shows(RendererState* renderer);
 static void test_platform_misuse(TestRun* run, PlatformState* platform);
 static void test_minimized_window(TestRun* run, PlatformState* platform);
 static void test_platform_init_titles(TestRun* run);
+static bool test_window_shows_red(const PlatformState& platform, RendererState* renderer);
 static void test_renderer_chaos(TestRun* run, RendererState* renderer,
                                 const PlatformState& platform);
 static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup);
@@ -1598,6 +1605,49 @@ static RendererTextureHandle test_chaos_texture(RendererState* renderer, uint64_
     return renderer_create_texture(renderer, description);
 }
 
+// Shows the test window, fills the game image with red for a few frames and reads the window's
+// pixels back: at least a quarter of them must be red (the rest are the black bars). Hides the
+// window again.
+static bool test_window_shows_red(const PlatformState& platform, RendererState* renderer)
+{
+    HWND window = (HWND)platform.window_handle;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    for (uint32_t frame = 0; frame < TEST_WINDOW_FRAMES; ++frame)
+    {
+        renderer_wait_for_frame(renderer);
+        renderer_begin_frame(renderer, RendererColor{ 1, 0, 0 });
+        renderer_end_frame(renderer);
+    }
+
+    HDC screen = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = WINDOW_SIZE;
+    info.bmiHeader.biHeight = -WINDOW_SIZE;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ previous = SelectObject(memory, bitmap);
+    bool printed = PrintWindow(window, memory, PW_CLIENTONLY | TEST_PRINT_FULL_CONTENT) != FALSE;
+
+    uint32_t red = 0;
+    const uint8_t* pixels = (const uint8_t*)bits;
+    for (int32_t index = 0; printed && index < WINDOW_SIZE * WINDOW_SIZE; ++index)
+    {
+        const uint8_t* pixel = pixels + index * RGBA_BYTES_PER_PIXEL;
+        red += (pixel[2] > 200 && pixel[1] < 50 && pixel[0] < 50) ? 1 : 0;
+    }
+
+    SelectObject(memory, previous);
+    DeleteObject(bitmap);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    ShowWindow(window, SW_HIDE);
+    return printed && red * 100 >= TEST_MIN_RED_PERCENT * WINDOW_SIZE * WINDOW_SIZE;
+}
+
 // Draws a red square at the top-left and returns whether it shows.
 static bool test_red_rect_shows(RendererState* renderer)
 {
@@ -2742,6 +2792,8 @@ static void test_fixed_game_resolution(TestRun* run,
     }
     test_check(run, log_get_problem_count() == problems,
                "frames with a fixed game size log no problem (the window copy isn't refused)");
+    test_check(run, test_window_shows_red(platform, renderer),
+               "the window itself shows the scaled game image");
 
     // 32x24 scaled by 2 is 64x48, centered with 8 pixels above and below.
     RendererPoint bar_end = { 0.0f, FIXED_GAME_BAR };
