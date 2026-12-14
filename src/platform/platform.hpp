@@ -66,6 +66,10 @@ struct PlatformInput
     int32_t mouse_x;
     int32_t mouse_y;
 
+    // Whether the mouse is over the window's drawing area. mouse_x/y keep the last position seen
+    // inside it (or outside, while a button is held and the mouse is captured).
+    bool mouse_in_window;
+
     // Wheel notches turned since the previous poll; positive is away from the user.
     float mouse_wheel;
 
@@ -91,6 +95,8 @@ struct PlatformState
     bool quit_requested;
     bool focused;
     bool text_input;
+    bool cursor_hidden;
+    bool cursor_confined;
     int32_t width;
     int32_t height;
     int64_t performance_frequency;
@@ -116,6 +122,15 @@ void platform_wait_for_events(PlatformState* platform);
 // text is collected and the system's input tool for Japanese, Chinese and Korean is switched
 // off, so it can't open over the game when keys are pressed.
 void platform_set_text_input(PlatformState* platform, bool enabled);
+
+// Shows or hides the mouse cursor while it is over the window's drawing area (it shows over the
+// borders and other windows). Shown by default. For games that draw their own cursor.
+void platform_set_cursor_visible(PlatformState* platform, bool visible);
+
+// Keeps the mouse cursor inside the window's drawing area while the window has focus (released on
+// alt-tab, back on return), or lets it go. Off by default. For edge-scrolling strategy games and
+// multi-monitor setups.
+void platform_set_cursor_confined(PlatformState* platform, bool confined);
 
 // Returns whether key is held down.
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key);

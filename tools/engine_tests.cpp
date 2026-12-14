@@ -194,6 +194,8 @@ static void test_window_dpi(TestRun* run, const PlatformState& platform);
 static void test_window_focus(TestRun* run, PlatformState* platform);
 static void test_keys(TestRun* run, PlatformState* platform);
 static void test_text_input(TestRun* run, PlatformState* platform);
+static void test_cursor(TestRun* run, PlatformState* platform);
+static bool test_cursor_clip_is_window(HWND window);
 static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
                           bool down);
 static bool test_only_key_down(const PlatformState& platform, PlatformKey key);
@@ -298,6 +300,7 @@ int main()
     test_window_focus(&run, &platform);
     test_keys(&run, &platform);
     test_text_input(&run, &platform);
+    test_cursor(&run, &platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -626,6 +629,60 @@ static void test_text_input(TestRun* run, PlatformState* platform)
 
     platform_set_text_input(platform, false);
     test_check(run, ImmGetContext(window) == nullptr, "the input tool is off again");
+}
+
+// The cursor hides over the drawing area, stays inside it while confined and focused, and the
+// platform knows when the mouse is over the window.
+static void test_cursor(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+    LPARAM over_drawing_area = MAKELPARAM(HTCLIENT, WM_MOUSEMOVE);
+
+    // Checked straight after the move: the real cursor is elsewhere, so Windows soon queues a
+    // WM_MOUSELEAVE, which the poll at the end takes in.
+    SendMessageW(window, WM_MOUSELEAVE, 0, 0);
+    SendMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(TEST_MOUSE_X, TEST_MOUSE_Y));
+    test_check(run, platform->input.mouse_in_window, "the mouse is over the window after a move");
+    SendMessageW(window, WM_MOUSELEAVE, 0, 0);
+    test_check(run, !platform->input.mouse_in_window, "the mouse is outside after it leaves");
+    platform_poll_events(platform);
+
+    platform_set_cursor_visible(platform, false);
+    LRESULT handled = SendMessageW(window, WM_SETCURSOR, (WPARAM)window, over_drawing_area);
+    test_check(run, handled == TRUE && GetCursor() == nullptr,
+               "a hidden cursor is not shown over the drawing area");
+
+    platform_set_cursor_visible(platform, true);
+    SendMessageW(window, WM_SETCURSOR, (WPARAM)window, over_drawing_area);
+    test_check(run, GetCursor() == LoadCursorW(nullptr, IDC_ARROW),
+               "a shown cursor is the arrow over the drawing area");
+
+    SendMessageW(window, WM_SETFOCUS, 0, 0);
+    platform_set_cursor_confined(platform, true);
+    test_check(run, test_cursor_clip_is_window(window),
+               "a confined cursor is kept in the drawing area");
+
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    test_check(run, !test_cursor_clip_is_window(window), "losing focus lets the cursor go");
+    SendMessageW(window, WM_SETFOCUS, 0, 0);
+    test_check(run, test_cursor_clip_is_window(window), "regaining focus confines it again");
+
+    platform_set_cursor_confined(platform, false);
+    test_check(run, !test_cursor_clip_is_window(window), "unconfining lets the cursor go");
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+}
+
+// Returns whether the cursor is clipped to exactly the window's drawing area.
+static bool test_cursor_clip_is_window(HWND window)
+{
+    RECT area = {};
+    GetClientRect(window, &area);
+    MapWindowPoints(window, nullptr, (POINT*)&area, 2);
+
+    RECT clip = {};
+    GetClipCursor(&clip);
+    return clip.left == area.left && clip.top == area.top && clip.right == area.right &&
+           clip.bottom == area.bottom;
 }
 
 // Sends a key message as Windows would for that key.

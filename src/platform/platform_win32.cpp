@@ -139,6 +139,9 @@ static PlatformState* window_platform;
 // The first half of a surrogate pair, waiting for the second; 0 when none.
 static uint32_t pending_high_surrogate;
 
+// Whether this module has the cursor clipped (ClipCursor is system-wide, so it is undone exactly).
+static bool cursor_clipped;
+
 // Scan code -> PlatformKey index + 1, for plain and extended codes; 0 means no key (e.g. the fake
 // Shift presses Windows sends around numpad keys with Num Lock on). Built at init.
 static uint8_t scan_code_to_platform_key[WIN32_SCAN_CODE_COUNT];
@@ -149,6 +152,8 @@ static void win32_set_key(WPARAM virtual_key, LPARAM lparam, bool down);
 static uint8_t win32_find_key(WPARAM virtual_key, LPARAM lparam);
 static bool win32_is_navigation_key(WPARAM virtual_key);
 static void win32_add_text(WPARAM code_unit);
+static void win32_update_cursor_clip();
+static void win32_track_mouse(HWND hwnd);
 static uint32_t win32_encode_utf8(uint32_t character, char* bytes);
 static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
 static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
@@ -175,6 +180,8 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     platform->quit_requested = false;
     platform->focused = false;
     platform->text_input = false;
+    platform->cursor_hidden = false;
+    platform->cursor_confined = false;
     pending_high_surrogate = 0;
     platform->width = description.width;
     platform->height = description.height;
@@ -298,6 +305,23 @@ void platform_set_text_input(PlatformState* platform, bool enabled)
     pending_high_surrogate = 0;
 }
 
+void platform_set_cursor_visible(PlatformState* platform, bool visible)
+{
+    platform->cursor_hidden = !visible;
+
+    // Windows sets the cursor again only when the mouse moves; do it now if it is over the window.
+    if (platform->input.mouse_in_window)
+    {
+        SetCursor(visible ? LoadCursorW(nullptr, IDC_ARROW) : nullptr);
+    }
+}
+
+void platform_set_cursor_confined(PlatformState* platform, bool confined)
+{
+    platform->cursor_confined = confined;
+    win32_update_cursor_clip();
+}
+
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key)
 {
     return platform.input.key_down[(uint32_t)key];
@@ -380,6 +404,9 @@ double platform_get_seconds(const PlatformState& platform)
 
 void platform_shutdown(PlatformState* platform)
 {
+    platform->cursor_confined = false;
+    win32_update_cursor_clip();
+
     if (platform->window_handle)
     {
         DestroyWindow((HWND)platform->window_handle);
@@ -436,6 +463,28 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             {
                 window_platform->width = LOWORD(lparam);
                 window_platform->height = HIWORD(lparam);
+                win32_update_cursor_clip();
+            }
+            return 0;
+
+        case WM_MOVE:
+            win32_update_cursor_clip();
+            return 0;
+
+        // Over the drawing area the cursor is the arrow or, if hidden, none; over the borders
+        // Windows picks its resize arrows.
+        case WM_SETCURSOR:
+            if (window_platform && window_platform->cursor_hidden && LOWORD(lparam) == HTCLIENT)
+            {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            break;
+
+        case WM_MOUSELEAVE:
+            if (window_platform)
+            {
+                window_platform->input.mouse_in_window = false;
             }
             return 0;
 
@@ -465,6 +514,7 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             if (window_platform)
             {
                 window_platform->focused = true;
+                win32_update_cursor_clip();
             }
             break;
 
@@ -475,6 +525,7 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             {
                 PlatformInput* input = &window_platform->input;
                 window_platform->focused = false;
+                win32_update_cursor_clip();
                 for (bool& down : input->key_down)
                 {
                     down = false;
@@ -491,6 +542,7 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             {
                 window_platform->input.mouse_x = GET_X_LPARAM(lparam);
                 window_platform->input.mouse_y = GET_Y_LPARAM(lparam);
+                win32_track_mouse(hwnd);
             }
             return 0;
 
@@ -606,6 +658,59 @@ static uint8_t win32_find_key(WPARAM virtual_key, LPARAM lparam)
 
     return extended ? extended_scan_code_to_platform_key[scan_code]
                     : scan_code_to_platform_key[scan_code];
+}
+
+// Clips the cursor to the window's drawing area while confined, focused and not minimized, and
+// lets it go otherwise. Called whenever any of those or the window's place changes.
+static void win32_update_cursor_clip()
+{
+    PlatformState* platform = window_platform;
+    bool clip = platform && platform->cursor_confined && platform->focused &&
+                platform->width > 0 && platform->height > 0;
+    if (!clip)
+    {
+        if (cursor_clipped && !ClipCursor(nullptr))
+        {
+            log_warning("The cursor could not be released (%lu)", GetLastError());
+        }
+        cursor_clipped = false;
+        return;
+    }
+
+    HWND window = (HWND)platform->window_handle;
+    RECT area = {};
+    GetClientRect(window, &area);
+    POINT top_left = { area.left, area.top };
+    POINT bottom_right = { area.right, area.bottom };
+    ClientToScreen(window, &top_left);
+    ClientToScreen(window, &bottom_right);
+    RECT screen_area = { top_left.x, top_left.y, bottom_right.x, bottom_right.y };
+    if (!ClipCursor(&screen_area))
+    {
+        log_warning("The cursor could not be kept in the window (%lu)", GetLastError());
+        return;
+    }
+    cursor_clipped = true;
+}
+
+// The first move over the window marks the mouse as inside and asks Windows for a WM_MOUSELEAVE.
+static void win32_track_mouse(HWND hwnd)
+{
+    if (window_platform->input.mouse_in_window)
+    {
+        return;
+    }
+
+    TRACKMOUSEEVENT track = {};
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_LEAVE;
+    track.hwndTrack = hwnd;
+    if (!TrackMouseEvent(&track))
+    {
+        log_warning("TrackMouseEvent failed (%lu)", GetLastError());
+        return;
+    }
+    window_platform->input.mouse_in_window = true;
 }
 
 // Adds one UTF-16 code unit of typed text to the poll's text, as UTF-8.

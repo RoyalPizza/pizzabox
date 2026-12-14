@@ -172,7 +172,11 @@ Missing features:
     keyboard, numpad against arrows, right Ctrl, fake Shift, Pause/Num Lock, side buttons and
     every key's name (182 checks).
 11. **Cursor control**: hide/show, keep it inside the window, a "mouse is in the window" flag.
-    **To build.**
+    **Done:** `platform_set_cursor_visible` (hidden over the drawing area only, through
+    `WM_SETCURSOR`, no `ShowCursor` counter), `platform_set_cursor_confined` (`ClipCursor` to the
+    drawing area while focused and not minimized; let go on alt-tab and at shutdown, back on
+    return, follows moves and resizes), `input.mouse_in_window` (`TrackMouseEvent`). A confined
+    cursor can't reach the title bar. Tests (197 checks) briefly clip the real cursor.
 12. **Raw mouse** (relative motion): only for aiming with a hidden cursor; low priority in 2D.
     **Reconsider later.**
 13. **Frame cap** when vsync is off or the window is in the background. Measured: an empty frame
