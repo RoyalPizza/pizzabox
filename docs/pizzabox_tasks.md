@@ -94,7 +94,7 @@
 | text 20k chars | 198.8 ms | 0.33 ms |
 
 ## Goal 23: Platform Layer Audit
-**Status:** Audited, nothing built yet. Each item is to be discussed before it is built.
+**Status:** Every item decided (2026-12-14); building the ones marked **To build**.
 
 Measured (Release, 2026-12-14): an empty message poll costs 0.005 us, and each queued message
 0.67 us (real mice merge their moves, so a queue that long doesn't happen). QPC ticks are 100 ns.
@@ -121,29 +121,52 @@ Bugs and reliability:
    the client area keeps its size in pixels; only the borders change. Tests fake a move to a 150%
    monitor and back (165 checks). Not changed: the window is still not scaled by DPI (a pixel
    size, so tiny at 200%), and Windows won't make a window narrower than about 120 pixels.
+   **Decided: the window stays a pixel size.** Games don't follow display scaling; if a window
+   ever looks too small, pick its starting size from the monitor's size instead.
 4. **Focus loss** resets the mouse position to (0, 0) (measured), and the game can't tell it lost
-   focus (to pause or mute).
+   focus (to pause or mute). **To build:** keep the mouse position; a focus check.
 5. **Release builds open a console window** (`main()` entry point, console subsystem). Docs
    disagree on where the entry point goes (the repo doc says `WinMain` in `platform_win32.cpp`);
-   tied to the file logging decision.
+   tied to the file logging decision. **To build:** no console in Release (the Windows
+   subsystem, still entering at `main`); Debug keeps it. Release logs go nowhere until file
+   logging is decided.
 
 Missing features:
 
-6. **Text input**: `WM_CHAR` as UTF-8 text per poll.
-7. **Borderless fullscreen** toggle, plus runtime title, size and minimum size.
-8. **Gamepad** (XInput: 4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree:
-   the Claude Doc is controller first with last-used device tracking and button glyphs; the repo
-   doc only has raw keyboard and mouse.
+6. **Text input**: `WM_CHAR` as UTF-8 text per poll. **To build**, with the system's input tool
+   (Japanese, Chinese, Korean) on only while the game asks for text, so it can't pop up in play.
+7. **Window modes.** **To build:** windowed, borderless fullscreen and exclusive fullscreen; the
+   game picks its starting mode (windowed if it doesn't) and can switch while running, and can
+   set the window size. The demo cycles them with F11. Exclusive fullscreen minimizes when focus
+   is lost (like a console pausing on its home menu); the other two keep running.
+   **Reconsider later** which modes to offer and the default.
+8. **Gamepad** (4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree: the
+   Claude Doc is controller first with last-used device tracking and button glyphs; the repo doc
+   only has raw keyboard and mouse. **To build with SDL3, gamepads only**: XInput sees only
+   Xbox-style pads, and SDL's drivers carry years of fixes for PlayStation, Switch and other
+   controllers. SDL is built once into a static library in `lib/`; our window, keyboard and mouse
+   stay our own code (keyboard and mouse arrive as messages to the window, so SDL could only do
+   them by owning the window). **Reconsider later**: our own lean gamepad code, or SDL for the
+   whole platform layer (e.g. when Linux starts).
 9. **Action mapping and pressed/released.** Docs disagree: the Claude Doc puts it in the engine
-   with TOML bindings and game code only asks about actions; this file says the game layer.
+   with TOML bindings and game code only asks about actions; this file said the game layer.
+   **To build in the engine, kept very simple** (like Godot's Input Map): actions bound to keys,
+   mouse buttons and gamepad buttons or stick directions; down, pressed, released per frame; the
+   last device used. Bindings in code until the TOML parser is added.
 10. **More keys and buttons**: numpad, Delete/Insert/Home/End/PgUp/PgDn, punctuation, left/right
     modifiers apart, mouse buttons 4 and 5, horizontal wheel, and keys by physical position
-    (WASD stays WASD on AZERTY).
+    (WASD stays WASD on AZERTY). **To build:** every key, by physical position; key names in the
+    player's layout (for rebinding menus); left/right modifiers apart; mouse buttons 4 and 5.
+    Horizontal wheel left out.
 11. **Cursor control**: hide/show, keep it inside the window, a "mouse is in the window" flag.
+    **To build.**
 12. **Raw mouse** (relative motion): only for aiming with a hidden cursor; low priority in 2D.
-13. **Frame cap** when vsync is off or the window is in the background (now 100% CPU and GPU).
-    Needs the high-resolution timer, since `Sleep` is 15 ms coarse.
-14. Lower: window icon, clipboard, files dropped on the window.
+    **Reconsider later.**
+13. **Frame cap** when vsync is off or the window is in the background. Measured: an empty frame
+    with vsync off runs at about 2290 fps and uses 42% of one CPU core (2% of a 20-core CPU); the
+    loop mostly waits on the GPU. The cost is GPU power and heat drawing frames never shown.
+    Would need the high-resolution timer, since `Sleep` is 15 ms coarse. **Reconsider later.**
+14. **Window icon.** **To build.** Clipboard and dropped files: dropped (a game, not an app).
 15. **Two update loops, like Unity and Godot.** **Done.** `game_update(game, delta_seconds)` runs
     once per frame (most game code: input, movement, camera, UI, animation);
     `game_fixed_update(game)` runs at a fixed 60 Hz (physics), before the frame's update, as in
@@ -151,6 +174,11 @@ Missing features:
     (`elapsed_seconds`) now moves every frame instead of in 60 Hz steps. Settles a doc
     disagreement: the repo doc said the whole update is fixed, the Claude Doc only physics.
     Test: each update moves only its own state (158 checks).
+
+16. **Font: lowercase and non-ASCII letters.** Not platform, found here: typed text (item 6)
+    arrives correctly, but the built-in 5x7 font has only capitals, digits and some symbols, so
+    "é" or lowercase can't be drawn. The Claude Doc plans TrueType fonts (non-ASCII as a maybe).
+    **Later.**
 
 Speed: nothing needed. Polling is free and input is already read right after the frame wait.
 The only lever is the renderer's frame latency (1 instead of 2 cuts up to a frame of input lag);
