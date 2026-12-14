@@ -116,6 +116,11 @@ Bugs and reliability:
    window opens on, and `WM_DPICHANGED` is ignored. On a 150% monitor a 1280x720 window gets a
    1274x703 client area, and the demo's 640x360 game drops from 2x to 1x with big black bars.
    The window size is also not scaled by DPI (tiny at 200%).
+   **Fixed:** the window is sized after it is created, with the DPI of the monitor it opened on
+   (`AdjustWindowRectExForDpi`), and on a DPI change (`WM_GETDPISCALEDSIZE`, `WM_DPICHANGED`)
+   the client area keeps its size in pixels; only the borders change. Tests fake a move to a 150%
+   monitor and back (165 checks). Not changed: the window is still not scaled by DPI (a pixel
+   size, so tiny at 200%), and Windows won't make a window narrower than about 120 pixels.
 4. **Focus loss** resets the mouse position to (0, 0) (measured), and the game can't tell it lost
    focus (to pause or mute).
 5. **Release builds open a console window** (`main()` entry point, console subsystem). Docs

@@ -14,6 +14,8 @@ constexpr uint32_t WIN32_VIRTUAL_KEY_COUNT = 256;
 constexpr WPARAM SYSCOMMAND_MASK = 0xfff0;
 constexpr USHORT KEY_HELD_BIT = 0x8000;
 constexpr const wchar_t* WIN32_WINDOW_CLASS_NAME = L"pizzabox_window_class";
+constexpr DWORD WIN32_WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
+constexpr DWORD WIN32_WINDOW_EX_STYLE = 0;
 
 struct Win32KeyMapping
 {
@@ -62,6 +64,8 @@ static uint8_t virtual_key_to_platform_key[WIN32_VIRTUAL_KEY_COUNT];
 static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 static void win32_set_key(WPARAM virtual_key, bool down);
 static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
+static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
+                                         SIZE* window_size);
 
 bool platform_init(PlatformState* platform, const PlatformDescription& description)
 {
@@ -96,14 +100,6 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
         return false;
     }
 
-    RECT window_rect = {};
-    window_rect.right = description.width;
-    window_rect.bottom = description.height;
-    if (!AdjustWindowRect(&window_rect, WS_OVERLAPPEDWINDOW, FALSE))
-    {
-        log_warning("AdjustWindowRect failed; window size includes the borders");
-    }
-
     wchar_t title[WIN32_MAX_TITLE_LENGTH];
     int converted = MultiByteToWideChar(CP_UTF8, 0, description.title, -1,
                                         title, WIN32_MAX_TITLE_LENGTH);
@@ -113,14 +109,14 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
         return false;
     }
 
-    HWND window = CreateWindowExW(0,
+    HWND window = CreateWindowExW(WIN32_WINDOW_EX_STYLE,
                                   WIN32_WINDOW_CLASS_NAME,
                                   title,
-                                  WS_OVERLAPPEDWINDOW,
+                                  WIN32_WINDOW_STYLE,
                                   CW_USEDEFAULT,
                                   CW_USEDEFAULT,
-                                  window_rect.right - window_rect.left,
-                                  window_rect.bottom - window_rect.top,
+                                  description.width,
+                                  description.height,
                                   nullptr,
                                   nullptr,
                                   (HINSTANCE)platform->instance_handle,
@@ -130,6 +126,19 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     {
         log_error("CreateWindowExW failed");
         return false;
+    }
+
+    // Border sizes depend on the DPI of the monitor the window opened on, which is only known
+    // now. Sizing with another monitor's DPI leaves the client area a few pixels short, and then
+    // a fixed game size may no longer fit at the scale it was meant for.
+    SIZE window_size = {};
+    if (!win32_window_size_for_client(description.width, description.height,
+                                      GetDpiForWindow(window), &window_size) ||
+        !SetWindowPos(window, nullptr, 0, 0, window_size.cx, window_size.cy,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+    {
+        log_warning("The window could not be sized; its client area may not be %dx%d",
+                    description.width, description.height);
     }
 
     LARGE_INTEGER frequency = {};
@@ -241,6 +250,31 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
                 window_platform->quit_requested = true;
             }
             return 0;
+
+        // Moving to a monitor with another DPI: the client area keeps its size in pixels (only
+        // the borders change), so the game's scale doesn't change. Windows asks for the new
+        // window size first, then passes it back as the suggested rect.
+        case WM_GETDPISCALEDSIZE:
+        {
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            return win32_window_size_for_client(client.right, client.bottom, (UINT)wparam,
+                                                (SIZE*)lparam);
+        }
+
+        case WM_DPICHANGED:
+        {
+            const RECT* suggested = (const RECT*)lparam;
+            if (!SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                              suggested->right - suggested->left,
+                              suggested->bottom - suggested->top,
+                              SWP_NOZORDER | SWP_NOACTIVATE))
+            {
+                log_warning("The window could not be resized for the new DPI (%lu)",
+                            GetLastError());
+            }
+            return 0;
+        }
 
         case WM_SIZE:
             if (window_platform)
@@ -375,4 +409,22 @@ static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND h
     {
         ReleaseCapture();
     }
+}
+
+// The outer window size whose client area is client_width x client_height at dpi.
+static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
+                                         SIZE* window_size)
+{
+    RECT rect = {};
+    rect.right = client_width;
+    rect.bottom = client_height;
+    if (!AdjustWindowRectExForDpi(&rect, WIN32_WINDOW_STYLE, FALSE, WIN32_WINDOW_EX_STYLE, dpi))
+    {
+        log_warning("AdjustWindowRectExForDpi failed (%lu)", GetLastError());
+        return false;
+    }
+
+    window_size->cx = rect.right - rect.left;
+    window_size->cy = rect.bottom - rect.top;
+    return true;
 }

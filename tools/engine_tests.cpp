@@ -8,6 +8,8 @@
 #include "renderer/shapes.hpp"
 #include "ui/font.hpp"
 
+#include <windows.h>
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +31,12 @@ constexpr uint64_t TEST_GAME_ARENA_SIZE = 4096;
 constexpr float TEST_FRAME_SECONDS = 1.0f / 120.0f;
 constexpr uint32_t TEST_FIXED_STEPS = 3;
 constexpr float TEST_FLOAT_TOLERANCE = 1e-6f;
+
+// DPI changes are faked by sending the window the messages Windows sends when it moves to a
+// monitor at 150% and back to 100%.
+constexpr UINT TEST_DPI_DEFAULT = 96;
+constexpr UINT TEST_DPI_HIGH = 144;
+constexpr int32_t TEST_DPI_MOVE = 10;
 
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
@@ -161,6 +169,8 @@ static void test_texture_lifetime(TestRun* run, RendererState* renderer);
 static void test_font_measure(TestRun* run);
 static void test_arena(TestRun* run);
 static void test_game_updates(TestRun* run);
+static void test_window_dpi(TestRun* run, const PlatformState& platform);
+static bool test_dpi_changed(HWND window, UINT dpi, int32_t x, int32_t y, SIZE size);
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
 static RendererRect test_square(int32_t column, int32_t row);
@@ -257,6 +267,7 @@ int main()
     test_font_measure(&run);
     test_arena(&run);
     test_game_updates(&run);
+    test_window_dpi(&run, platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -408,6 +419,57 @@ static void test_game_updates(TestRun* run)
                "the fixed update keeps the previous step for blending");
 
     game_shutdown(&game);
+}
+
+// The client area is the size asked for, and stays that size in pixels when the window moves to
+// a monitor with another DPI (only the borders change).
+static void test_window_dpi(TestRun* run, const PlatformState& platform)
+{
+    HWND window = (HWND)platform.window_handle;
+    RECT client = {};
+    GetClientRect(window, &client);
+    test_check(run, client.right == platform.width && client.bottom == platform.height,
+               "the platform's window size matches the client area");
+    // Only the height: Windows won't make a window this narrow (64 wide comes out 120).
+    test_check(run, client.bottom == WINDOW_SIZE, "the client area is the height asked for");
+
+    RECT window_rect = {};
+    GetWindowRect(window, &window_rect);
+    SIZE original = { window_rect.right - window_rect.left, window_rect.bottom - window_rect.top };
+
+    RECT expected = { 0, 0, client.right, client.bottom };
+    AdjustWindowRectExForDpi(&expected, WS_OVERLAPPEDWINDOW, FALSE, 0, TEST_DPI_HIGH);
+    SIZE high = {};
+    BOOL answered = (BOOL)SendMessageW(window, WM_GETDPISCALEDSIZE, TEST_DPI_HIGH, (LPARAM)&high);
+    test_check(run, answered && high.cx == expected.right - expected.left &&
+                    high.cy == expected.bottom - expected.top,
+               "at a new DPI the window asks for the size that keeps its client area");
+    test_check(run, high.cx > original.cx && high.cy > original.cy,
+               "at 150% the borders get thicker");
+
+    int32_t x = window_rect.left + TEST_DPI_MOVE;
+    int32_t y = window_rect.top + TEST_DPI_MOVE;
+    test_check(run, test_dpi_changed(window, TEST_DPI_HIGH, x, y, high),
+               "a DPI change moves and sizes the window to the suggested rect");
+
+    test_check(run, test_dpi_changed(window, TEST_DPI_DEFAULT, window_rect.left, window_rect.top,
+                                     original),
+               "a DPI change back restores the window");
+    GetClientRect(window, &client);
+    test_check(run, client.right == platform.width && client.bottom == platform.height,
+               "after the DPI changes the client area is its old size");
+}
+
+// Sends WM_DPICHANGED as Windows would, and returns whether the window took the suggested rect.
+static bool test_dpi_changed(HWND window, UINT dpi, int32_t x, int32_t y, SIZE size)
+{
+    RECT suggested = { x, y, x + size.cx, y + size.cy };
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&suggested);
+
+    RECT now = {};
+    GetWindowRect(window, &now);
+    return now.left == suggested.left && now.top == suggested.top &&
+           now.right == suggested.right && now.bottom == suggested.bottom;
 }
 
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path)
