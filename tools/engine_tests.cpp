@@ -38,6 +38,10 @@ constexpr UINT TEST_DPI_DEFAULT = 96;
 constexpr UINT TEST_DPI_HIGH = 144;
 constexpr int32_t TEST_DPI_MOVE = 10;
 
+// Input is faked by sending the window the messages Windows would send.
+constexpr int32_t TEST_MOUSE_X = 30;
+constexpr int32_t TEST_MOUSE_Y = 20;
+
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr uint32_t FRAME_BYTES = WINDOW_SIZE * WINDOW_SIZE * RGBA_BYTES_PER_PIXEL;
@@ -170,6 +174,7 @@ static void test_font_measure(TestRun* run);
 static void test_arena(TestRun* run);
 static void test_game_updates(TestRun* run);
 static void test_window_dpi(TestRun* run, const PlatformState& platform);
+static void test_window_focus(TestRun* run, PlatformState* platform);
 static bool test_dpi_changed(HWND window, UINT dpi, int32_t x, int32_t y, SIZE size);
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
@@ -268,6 +273,7 @@ int main()
     test_arena(&run);
     test_game_updates(&run);
     test_window_dpi(&run, platform);
+    test_window_focus(&run, &platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -458,6 +464,32 @@ static void test_window_dpi(TestRun* run, const PlatformState& platform)
     GetClientRect(window, &client);
     test_check(run, client.right == platform.width && client.bottom == platform.height,
                "after the DPI changes the client area is its old size");
+}
+
+// Losing focus lets go of every key and button but keeps the mouse where it was.
+static void test_window_focus(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+    SendMessageW(window, WM_SETFOCUS, 0, 0);
+    test_check(run, platform_is_focused(*platform), "the window reports gaining focus");
+
+    PostMessageW(window, WM_MOUSEMOVE, 0, MAKELPARAM(TEST_MOUSE_X, TEST_MOUSE_Y));
+    PostMessageW(window, WM_KEYDOWN, 'A', 0);
+    PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(TEST_MOUSE_X, TEST_MOUSE_Y));
+    platform_poll_events(platform);
+    test_check(run, platform_is_key_down(*platform, PlatformKey::A) &&
+                    platform_is_mouse_button_down(*platform, PlatformMouseButton::LEFT),
+               "a key and a mouse button are down before focus is lost");
+
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    test_check(run, !platform_is_focused(*platform), "the window reports losing focus");
+    test_check(run, !platform_is_key_down(*platform, PlatformKey::A) &&
+                    !platform_is_mouse_button_down(*platform, PlatformMouseButton::LEFT),
+               "losing focus lets go of keys and mouse buttons");
+    test_check(run, platform->input.mouse_x == TEST_MOUSE_X &&
+                    platform->input.mouse_y == TEST_MOUSE_Y,
+               "losing focus keeps the mouse position");
+    ReleaseCapture();
 }
 
 // Sends WM_DPICHANGED as Windows would, and returns whether the window took the suggested rect.

@@ -124,7 +124,8 @@ Bugs and reliability:
    **Decided: the window stays a pixel size.** Games don't follow display scaling; if a window
    ever looks too small, pick its starting size from the monitor's size instead.
 4. **Focus loss** resets the mouse position to (0, 0) (measured), and the game can't tell it lost
-   focus (to pause or mute). **To build:** keep the mouse position; a focus check.
+   focus (to pause or mute). **Done:** losing focus lets go of keys and buttons but keeps the
+   mouse position; `platform_is_focused` (170 checks).
 5. **Release builds open a console window** (`main()` entry point, console subsystem). Docs
    disagree on where the entry point goes (the repo doc says `WinMain` in `platform_win32.cpp`);
    tied to the file logging decision. **To build:** no console in Release (the Windows

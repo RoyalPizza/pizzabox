@@ -85,6 +85,7 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     window_platform = platform;
     platform->instance_handle = GetModuleHandleW(nullptr);
     platform->quit_requested = false;
+    platform->focused = false;
     platform->width = description.width;
     platform->height = description.height;
 
@@ -198,6 +199,11 @@ bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseB
     return platform.input.mouse_button_down[(uint32_t)button];
 }
 
+bool platform_is_focused(const PlatformState& platform)
+{
+    return platform.focused;
+}
+
 bool platform_should_quit(const PlatformState& platform)
 {
     return platform.quit_requested;
@@ -306,11 +312,28 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             }
             break;
 
-        // Keys released while another window has focus never send a key up.
+        case WM_SETFOCUS:
+            if (window_platform)
+            {
+                window_platform->focused = true;
+            }
+            break;
+
+        // Keys released while another window has focus never send a key up, so everything held
+        // is let go now. The mouse position stays: the mouse didn't move.
         case WM_KILLFOCUS:
             if (window_platform)
             {
-                window_platform->input = {};
+                PlatformInput* input = &window_platform->input;
+                window_platform->focused = false;
+                for (bool& down : input->key_down)
+                {
+                    down = false;
+                }
+                for (bool& down : input->mouse_button_down)
+                {
+                    down = false;
+                }
             }
             break;
 

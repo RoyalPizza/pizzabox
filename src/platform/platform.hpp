@@ -53,6 +53,7 @@ struct PlatformState
     void* instance_handle;
     void* window_handle;
     bool quit_requested;
+    bool focused;
     int32_t width;
     int32_t height;
     int64_t performance_frequency;
@@ -79,6 +80,10 @@ bool platform_is_key_down(const PlatformState& platform, PlatformKey key);
 
 // Returns whether button is held down.
 bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseButton button);
+
+// Returns whether the window has keyboard focus. False after alt-tab or a click on another
+// window; a game may pause or mute then. Keys and buttons read as up while unfocused.
+bool platform_is_focused(const PlatformState& platform);
 
 // Returns true once the window has been closed.
 bool platform_should_quit(const PlatformState& platform);
