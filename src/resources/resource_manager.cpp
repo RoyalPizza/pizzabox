@@ -132,8 +132,7 @@ RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, cons
         entry = &loose_entry;
     }
 
-    return renderer_create_shader(manager->renderer, path, (const char*)entry->data,
-                                  entry->data_size);
+    return renderer_create_shader(manager->renderer, path, entry->data, entry->data_size);
 }
 
 bool resource_manager_load_audio(ResourceManager* manager,

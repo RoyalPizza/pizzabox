@@ -5,13 +5,31 @@ if not exist bin mkdir bin
 if not exist obj mkdir obj
 
 set DEFINES=/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE
-set COMMON=/nologo /std:c++20 /W4 /WX /GR- /EHsc /MP /Isrc %DEFINES% /Fo:obj\
+set COMMON=/nologo /std:c++20 /W4 /WX /GR- /EHsc /MP /Isrc /Iobj\generated %DEFINES% /Fo:obj\
 set FLAGS=%COMMON% /Zi /Od /FS /Fd:obj\
 rem Release: whole-program optimization, so calls between files can be inlined.
 if "%1"=="release" set FLAGS=%COMMON% /O2 /GL /DNDEBUG
 set LINK_FLAGS=
 if "%1"=="release" set LINK_FLAGS=/LTCG
-set LIBS=user32.lib gdi32.lib ole32.lib d3d11.lib dxgi.lib d3dcompiler.lib xaudio2.lib
+set LIBS=user32.lib gdi32.lib ole32.lib d3d11.lib dxgi.lib xaudio2.lib
+
+rem Shaders are compiled here, never by the game; a shader error stops the build. The engine's
+rem own shaders become obj\generated\renderer_shaders.hpp, every resources\shaders\*.hlsl a .cso
+rem next to it, and the engine tests' shaders go to obj\test-shaders.
+if not exist obj\generated mkdir obj\generated
+if not exist obj\test-shaders mkdir obj\test-shaders
+cl %FLAGS% tools\compile_shaders.cpp src\core\log.cpp src\core\file.cpp /Fe:bin\compile_shaders.exe /link %LINK_FLAGS% d3dcompiler.lib
+if errorlevel 1 exit /b 1
+bin\compile_shaders.exe engine obj\generated\renderer_shaders.hpp
+if errorlevel 1 exit /b 1
+for %%f in (resources\shaders\*.hlsl) do (
+    bin\compile_shaders.exe pixel "%%f" "resources\shaders\%%~nf.cso"
+    if errorlevel 1 exit /b 1
+)
+for %%f in (tools\test-shaders\*.hlsl) do (
+    bin\compile_shaders.exe pixel "%%f" "obj\test-shaders\%%~nf.cso"
+    if errorlevel 1 exit /b 1
+)
 
 rem Engine code is compiled once and linked into the game and the tools.
 set ENGINE_SOURCES=
@@ -46,6 +64,6 @@ set TEXTURES=resources/textures/block_red.ppm
 set TEXTURES=%TEXTURES% resources/textures/block_green.ppm
 set TEXTURES=%TEXTURES% resources/textures/block_blue.ppm
 set AUDIO=resources/audio/music_loop.wav resources/audio/sfx_a.wav resources/audio/sfx_b.wav
-set SHADERS=resources/shaders/shimmer.hlsl
+set SHADERS=resources/shaders/shimmer.cso
 bin\pack_resources.exe data.pak %TEXTURES% %AUDIO% %SHADERS%
 if errorlevel 1 exit /b 1

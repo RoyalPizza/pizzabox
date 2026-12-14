@@ -82,7 +82,7 @@ static ResourceType pack_get_resource_type(const char* path)
         return ResourceType::AUDIO;
     }
 
-    if (extension && strcmp(extension, ".hlsl") == 0)
+    if (extension && strcmp(extension, ".cso") == 0)
     {
         return ResourceType::SHADER;
     }

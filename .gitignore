@@ -4,6 +4,7 @@ obj/*
 !obj/.gitkeep
 data.pak
 resources/audio/*.wav
+resources/shaders/*.cso
 *.pdb
 *.ilk
 *.user

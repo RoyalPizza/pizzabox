@@ -1,10 +1,11 @@
+#include "core/file.hpp"
 #include "core/log.hpp"
 #include "platform/platform.hpp"
 #include "renderer/renderer.hpp"
 #include "ui/font.hpp"
 
 #include <stdint.h>
-#include <string.h>
+#include <stdio.h>
 
 #include <algorithm>
 #include <array>
@@ -66,12 +67,9 @@ struct BenchmarkCase
 };
 
 // A cheap custom shader for the shader-switching cases: the default with red and blue swapped.
-constexpr const char* SWAP_SHADER_SOURCE =
-    "float4 ps_main(PsIn input) : SV_TARGET\n"
-    "{\n"
-    "    return (sample_slot(input.texture_slot, input.uv) * input.color).bgra;\n"
-    "}\n";
-
+// Its source is tools/test-shaders/swizzle.hlsl; build.bat compiles it here.
+constexpr const char* SWAP_SHADER_PATH = "obj/test-shaders/swizzle.cso";
+constexpr uint32_t SHADER_FILE_MAX = 16384;
 constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "rects 1k", BenchmarkScene::RECTS, 1000 },
     { "rects 10k", BenchmarkScene::RECTS, 10000 },
@@ -118,6 +116,7 @@ static bool benchmark_run_case(PlatformState* platform,
                                const BenchmarkCase& benchmark_case,
                                BenchmarkResult* result);
 static RendererRect benchmark_scatter_rect(uint32_t index, uint32_t frame, float size);
+static RendererShaderHandle benchmark_load_shader(RendererState* renderer, const char* path);
 
 int main()
 {
@@ -157,8 +156,7 @@ int main()
 
     platform_show_window(&platform);
 
-    assets.swap_shader = renderer_create_shader(&renderer, "swap", SWAP_SHADER_SOURCE,
-                                                strlen(SWAP_SHADER_SOURCE));
+    assets.swap_shader = benchmark_load_shader(&renderer, SWAP_SHADER_PATH);
     if (!font_init(&assets.font, &renderer) || assets.swap_shader.value == 0)
     {
         renderer_shutdown(&renderer);
@@ -411,4 +409,25 @@ static RendererRect benchmark_scatter_rect(uint32_t index, uint32_t frame, float
     rect.width = size;
     rect.height = size;
     return rect;
+}
+
+// Loads compiled shader bytecode and creates the shader. Returns handle 0 on failure.
+static RendererShaderHandle benchmark_load_shader(RendererState* renderer, const char* path)
+{
+    std::array<uint8_t, SHADER_FILE_MAX> bytecode = {};
+
+    FILE* file = file_open(path, "rb");
+    if (!file)
+    {
+        log_error("Benchmark shader '%s' is missing; build.bat compiles it", path);
+        return {};
+    }
+
+    size_t size = fread(bytecode.data(), 1, bytecode.size(), file);
+    if (fclose(file) != 0)
+    {
+        return {};
+    }
+
+    return renderer_create_shader(renderer, path, bytecode.data(), size);
 }

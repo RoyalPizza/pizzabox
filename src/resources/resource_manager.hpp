@@ -46,7 +46,7 @@ void resource_manager_init(ResourceManager* manager,
 // Returns a handle with value 0 and logs an error on failure.
 RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, const char* path);
 
-// Finds a shader's HLSL source in the pack or loads it from disk and compiles it.
+// Finds a compiled shader (.cso) in the pack or loads it from disk and creates it.
 // Returns handle 0 and logs an error on failure.
 RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, const char* path);
 

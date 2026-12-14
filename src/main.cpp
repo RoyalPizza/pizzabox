@@ -37,7 +37,7 @@ constexpr const char* RESOURCE_PACK_PATH = "data.pak";
 constexpr RendererColor CLEAR_COLOR = { 0.05f, 0.06f, 0.08f };
 
 // The demo draws the last block with this shader.
-constexpr const char* DEMO_SHADER_PATH = "resources/shaders/shimmer.hlsl";
+constexpr const char* DEMO_SHADER_PATH = "resources/shaders/shimmer.cso";
 constexpr uint32_t DEMO_SHADED_TEXTURE = 2;
 
 // The red block spins, the green block flips every second, every block casts a multiplied shadow

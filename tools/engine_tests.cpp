@@ -8,7 +8,6 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 #include <array>
 
@@ -61,36 +60,20 @@ constexpr uint32_t RGB_CHANNELS = 3;
 // Render target tests use a target two squares wide and tall.
 constexpr int32_t TARGET_SIZE = 32;
 
-// Every shader the game ships must compile.
+// Every shader the game ships must load. build.bat compiles them; a compile error stops the build.
 constexpr const char* SHIPPED_SHADERS[] = {
-    "resources/shaders/shimmer.hlsl",
+    "resources/shaders/shimmer.cso",
 };
 
-constexpr const char* RED_SHADER =
-    "float4 ps_main(PsIn input) : SV_TARGET\n"
-    "{\n"
-    "    return float4(1.0f, 0.0f, 0.0f, 1.0f);\n"
-    "}\n";
+// The test shaders' sources are in tools/test-shaders; build.bat compiles them here.
+constexpr const char* RED_SHADER = "obj/test-shaders/red.cso";
+constexpr const char* PARAMETER_SHADER = "obj/test-shaders/parameter.cso";
+constexpr const char* SWIZZLE_SHADER = "obj/test-shaders/swizzle.cso";
 
-// Outputs parameters[0], to check parameters reach the shader.
-constexpr const char* PARAMETER_SHADER =
-    "float4 ps_main(PsIn input) : SV_TARGET\n"
-    "{\n"
-    "    return parameters[0];\n"
-    "}\n";
-
-// Uses the header's sample_slot and input.color like the default shader, but swaps red and blue.
-constexpr const char* SWIZZLE_SHADER =
-    "float4 ps_main(PsIn input) : SV_TARGET\n"
-    "{\n"
-    "    return (sample_slot(input.texture_slot, input.uv) * input.color).bgra;\n"
-    "}\n";
-
-constexpr const char* BROKEN_SHADER =
-    "float4 ps_main(PsIn input) : SV_TARGET\n"
-    "{\n"
-    "    return not_a_variable;\n"
-    "}\n";
+// Not shader bytecode: the renderer must refuse it.
+constexpr uint8_t GARBAGE_BYTECODE[] = {
+    'n', 'o', 't', ' ', 'a', ' ', 's', 'h', 'a', 'd', 'e', 'r',
+};
 
 struct TestColor
 {
@@ -110,9 +93,7 @@ static RendererTextureHandle test_create_texture(RendererState* renderer);
 static void test_texture_lifetime(TestRun* run, RendererState* renderer);
 static void test_font_measure(TestRun* run);
 static void test_arena(TestRun* run);
-static RendererShaderHandle test_create_shader(RendererState* renderer,
-                                               const char* name,
-                                               const char* source);
+static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
 static RendererRect test_square(int32_t column, int32_t row);
 static bool test_square_is(const uint8_t* pixels, int32_t column, int32_t row, TestColor color);
@@ -286,11 +267,27 @@ static void test_arena(TestRun* run)
     arena_shutdown(&arena);
 }
 
-static RendererShaderHandle test_create_shader(RendererState* renderer,
-                                               const char* name,
-                                               const char* source)
+// Loads compiled shader bytecode from path and creates the shader. Returns handle 0 if the file
+// is missing or the renderer refuses it.
+static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path)
 {
-    return renderer_create_shader(renderer, name, source, strlen(source));
+    std::array<uint8_t, SHADER_FILE_MAX> bytecode = {};
+    uint64_t size = 0;
+
+    FILE* file = file_open(path, "rb");
+    if (!file)
+    {
+        log_error("Test shader '%s' is missing; build.bat compiles it", path);
+        return {};
+    }
+
+    size = fread(bytecode.data(), 1, bytecode.size(), file);
+    if (fclose(file) != 0)
+    {
+        size = 0;
+    }
+
+    return renderer_create_shader(renderer, path, bytecode.data(), size);
 }
 
 static RendererRect test_square(int32_t column, int32_t row)
@@ -314,9 +311,9 @@ static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor
 // Draws with the default and custom shaders and reads the pixels back.
 static void test_shader_pixels(TestRun* run, RendererState* renderer)
 {
-    RendererShaderHandle red = test_create_shader(renderer, "red", RED_SHADER);
-    RendererShaderHandle parameter = test_create_shader(renderer, "parameter", PARAMETER_SHADER);
-    RendererShaderHandle swizzle = test_create_shader(renderer, "swizzle", SWIZZLE_SHADER);
+    RendererShaderHandle red = test_create_shader(renderer, RED_SHADER);
+    RendererShaderHandle parameter = test_create_shader(renderer, PARAMETER_SHADER);
+    RendererShaderHandle swizzle = test_create_shader(renderer, SWIZZLE_SHADER);
     test_check(run, red.value != 0 && parameter.value != 0 && swizzle.value != 0,
                "valid shaders compile");
 
@@ -380,7 +377,7 @@ static void test_shader_pixels(TestRun* run, RendererState* renderer)
 // Shader and parameter changes split batches; repeating the same state must not.
 static void test_shader_batching(TestRun* run, RendererState* renderer)
 {
-    RendererShaderHandle red = test_create_shader(renderer, "red", RED_SHADER);
+    RendererShaderHandle red = test_create_shader(renderer, RED_SHADER);
     RendererRect rect = { 0, 0, 1, 1 };
     RendererColor white = { 1, 1, 1 };
 
@@ -435,17 +432,18 @@ static void test_shader_batching(TestRun* run, RendererState* renderer)
 
 static void test_shader_lifetime(TestRun* run, RendererState* renderer)
 {
-    log_info("The next shader errors are expected: the test compiles broken source on purpose");
-    RendererShaderHandle broken = test_create_shader(renderer, "broken", BROKEN_SHADER);
-    test_check(run, broken.value == 0, "broken source returns handle 0");
+    log_info("The next shader errors are expected: the test passes bad bytecode on purpose");
+    RendererShaderHandle garbage = renderer_create_shader(renderer, "garbage", GARBAGE_BYTECODE,
+                                                          sizeof(GARBAGE_BYTECODE));
+    test_check(run, garbage.value == 0, "bytes that aren't shader bytecode return handle 0");
 
-    RendererShaderHandle empty = renderer_create_shader(renderer, "empty", "", 0);
-    test_check(run, empty.value == 0, "empty source returns handle 0");
+    RendererShaderHandle empty = renderer_create_shader(renderer, "empty", GARBAGE_BYTECODE, 0);
+    test_check(run, empty.value == 0, "empty bytecode returns handle 0");
 
     // A destroyed shader's handle falls back to the default, even after its slot is reused.
-    RendererShaderHandle first = test_create_shader(renderer, "red", RED_SHADER);
+    RendererShaderHandle first = test_create_shader(renderer, RED_SHADER);
     renderer_destroy_shader(renderer, first);
-    RendererShaderHandle second = test_create_shader(renderer, "parameter", PARAMETER_SHADER);
+    RendererShaderHandle second = test_create_shader(renderer, PARAMETER_SHADER);
     test_check(run, second.value != 0 && second.value != first.value,
                "a reused shader slot gets a new handle");
 
@@ -477,7 +475,7 @@ static void test_shader_lifetime(TestRun* run, RendererState* renderer)
     bool all_created = true;
     for (uint32_t index = 0; index < MANY_SHADERS; ++index)
     {
-        RendererShaderHandle shader = test_create_shader(renderer, "red", RED_SHADER);
+        RendererShaderHandle shader = test_create_shader(renderer, RED_SHADER);
         all_created = all_created && shader.value != 0;
         renderer_destroy_shader(renderer, shader);
     }
@@ -497,28 +495,8 @@ static void test_shipped_shaders(TestRun* run, RendererState* renderer)
 {
     for (const char* path : SHIPPED_SHADERS)
     {
-        std::array<char, SHADER_FILE_MAX> source = {};
-        uint64_t length = 0;
-
-        FILE* file = file_open(path, "rb");
-        if (file)
-        {
-            length = fread(source.data(), 1, source.size(), file);
-            if (fclose(file) != 0)
-            {
-                length = 0;
-            }
-        }
-
-        RendererShaderHandle shader = renderer_create_shader(renderer, path, source.data(),
-                                                             length);
-        bool compiled = length > 0 && shader.value != 0;
-        if (!compiled)
-        {
-            log_error("Shipped shader '%s' did not compile", path);
-        }
-
-        test_check(run, compiled, "a shipped shader compiles");
+        RendererShaderHandle shader = test_create_shader(renderer, path);
+        test_check(run, shader.value != 0, "a shipped shader loads");
         renderer_destroy_shader(renderer, shader);
     }
 }
@@ -816,7 +794,7 @@ static void test_blend_modes(TestRun* run, RendererState* renderer)
     renderer_draw_rect(renderer, test_square(2, 1), RendererColor{ 0, 0, 0, 0.5f });
 
     // A custom shader under MULTIPLY still gets the see-through fix.
-    RendererShaderHandle swizzle = test_create_shader(renderer, "swizzle", SWIZZLE_SHADER);
+    RendererShaderHandle swizzle = test_create_shader(renderer, SWIZZLE_SHADER);
     renderer_set_shader(renderer, swizzle);
     renderer_draw_rect(renderer, test_square(3, 1), RendererColor{ 0, 0, 0, 0 });
     renderer_set_shader(renderer, RendererShaderHandle{});

@@ -1,6 +1,7 @@
 -xc++
 -std=c++20
 -Isrc
+-Iobj/generated
 -DWIN32_LEAN_AND_MEAN
 -DNOMINMAX
 -DUNICODE

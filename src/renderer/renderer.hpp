@@ -222,16 +222,15 @@ void renderer_draw_triangle(RendererState* renderer,
 RendererTextureHandle renderer_create_texture(RendererState* renderer,
                                               const RendererTextureDescription& description);
 
-// Compiles a pixel shader from HLSL source that defines
+// Creates a pixel shader from bytecode that build.bat compiled (tools/compile_shaders.cpp) from
+// an .hlsl file defining
 //     float4 ps_main(PsIn input) : SV_TARGET
-// The engine puts its shader header in front: PsIn (position, uv, color, texture_slot),
-// sample_slot(slot, uv), parameters[4], screen_size. The default shader is
-//     return sample_slot(input.texture_slot, input.uv) * input.color;
-// name labels compiler errors. Returns handle 0 and logs the errors on failure.
+// with the engine's header in front (see renderer/shader_source.hpp). Shader errors fail the
+// build, not the game. name labels log messages. Returns handle 0 and logs on failure.
 RendererShaderHandle renderer_create_shader(RendererState* renderer,
                                             const char* name,
-                                            const char* source,
-                                            uint64_t source_length);
+                                            const void* bytecode,
+                                            uint64_t bytecode_size);
 
 // Releases a shader. Draws set to use it go back to the default. Ignores invalid handles.
 void renderer_destroy_shader(RendererState* renderer, RendererShaderHandle shader);

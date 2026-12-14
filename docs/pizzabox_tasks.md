@@ -93,6 +93,14 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 13: Build-Time Shaders
+**Status:** Done.
+
+- `tools/compile_shaders.cpp` (the only code that links `d3dcompiler`) compiles the engine's vertex and default pixel shaders into `obj/generated/renderer_shaders.hpp`, every `resources/shaders/*.hlsl` into a `.cso` beside it, and the engine tests' shaders (`tools/test-shaders`) into `obj/test-shaders`. A compile error stops `build.bat`.
+- `renderer_create_shader(name, bytecode, size)`; `resource_manager_load_shader` loads `.cso`. The engine header/footer text lives in `src/renderer/shader_source.hpp`.
+- The game exe no longer depends on `d3dcompiler_47.dll` and compiles nothing at startup.
+- Vulkan later: the same tool can emit SPIR-V.
+
 ## Goal 12: Render Targets
 **Status:** Done.
 
