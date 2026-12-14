@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 11: Scissor
+**Status:** Done.
+
+- `renderer_set_scissor(rect)` / `renderer_clear_scissor()`: rect in game pixels, rounded to whole pixels and clamped to the game image; every frame starts without one. Done by the GPU, free per quad; a change starts a new batch.
+- Demo: a scrolling list in a panel, cut at the panel's edge.
+- Tests: exact edges, screen space under a camera, rotated sprites, empty and off-screen rects, batching, reset per frame (84 checks).
+
 ## Goal 10: Sprite Flip/Rotation And Blend Modes
 **Status:** Done.
 

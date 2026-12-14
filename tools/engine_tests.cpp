@@ -123,6 +123,7 @@ static void test_sprites(TestRun* run, RendererState* renderer);
 static bool test_pixel_near(const uint8_t* pixels, int32_t x, int32_t y,
                             float red, float green, float blue);
 static void test_blend_modes(TestRun* run, RendererState* renderer);
+static void test_scissor(TestRun* run, RendererState* renderer);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
                                        RendererState* renderer,
@@ -165,6 +166,7 @@ int main()
     test_camera_drawing(&run, &renderer);
     test_sprites(&run, &renderer);
     test_blend_modes(&run, &renderer);
+    test_scissor(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_font_measure(&run);
@@ -854,4 +856,102 @@ static void test_blend_modes(TestRun* run, RendererState* renderer)
                "a frame starts with ALPHA blending");
 
     renderer_destroy_shader(renderer, swizzle);
+}
+
+static void test_scissor(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererRect everything = { 0, 0, (float)WINDOW_SIZE, (float)WINDOW_SIZE };
+
+    // A rect over the whole screen, cut down to one square.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_scissor(renderer, test_square(1, 1));
+    renderer_draw_rect(renderer, everything, RendererColor{ 1, 0, 0 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, captured && test_square_is(pixels.data(), 1, 1, red),
+               "drawing shows inside the scissor");
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, black) &&
+                        test_square_is(pixels.data(), 2, 1, black) &&
+                        test_square_is(pixels.data(), 1, 2, black),
+               "drawing is cut off outside the scissor");
+    int32_t edge = (int32_t)SQUARE_SIZE;
+    test_check(run, captured && test_pixel_is(pixels.data(), edge, edge, red) &&
+                        test_pixel_is(pixels.data(), edge - 1, edge, black) &&
+                        test_pixel_is(pixels.data(), 2 * edge - 1, edge, red) &&
+                        test_pixel_is(pixels.data(), 2 * edge, edge, black),
+               "the scissor's edges are exact pixels");
+
+    // The scissor stays in screen space under a camera; a rotated sprite is cut too; clearing
+    // it lets drawing through again.
+    RendererTextureDescription across_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureHandle across = renderer_create_texture(renderer, across_description);
+    RendererSprite turned = {};
+    turned.texture = across;
+    turned.rect = RendererRect{ 0, (float)WINDOW_SIZE / 2 - SQUARE_SIZE,
+                                (float)WINDOW_SIZE, 2 * SQUARE_SIZE };
+    turned.rotation = QUARTER_TURN;
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_camera(renderer, RendererCamera{ CAMERA_SPOT, CAMERA_SPOT, CAMERA_ZOOM });
+    renderer_set_scissor(renderer, test_square(0, 0));
+    renderer_draw_rect(renderer, RendererRect{ CAMERA_SPOT - 100, CAMERA_SPOT - 100, 200, 200 },
+                       RendererColor{ 1, 0, 0 });
+    renderer_set_screen_space(renderer);
+    renderer_set_scissor(renderer, test_square(2, 0));
+    renderer_draw_sprite(renderer, turned);
+    renderer_clear_scissor(renderer);
+    renderer_draw_rect(renderer, test_square(3, 3), RendererColor{ 0, 1, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 1, black),
+               "the scissor is in screen space whatever the camera");
+    test_check(run, captured && test_square_is(pixels.data(), 2, 0, red) &&
+                        test_square_is(pixels.data(), 2, 3, black),
+               "a rotated sprite is cut by the scissor too");
+    test_check(run, captured && test_square_is(pixels.data(), 3, 3, green),
+               "clearing the scissor draws everywhere again");
+
+    // An empty scissor cuts everything; one partly off screen is clamped to it.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_scissor(renderer, RendererRect{ 10, 10, 0, 0 });
+    renderer_draw_rect(renderer, everything, RendererColor{ 1, 0, 0 });
+    float off_screen = 100.0f;
+    renderer_set_scissor(renderer, RendererRect{ -off_screen, -off_screen,
+                                                 off_screen + SQUARE_SIZE,
+                                                 off_screen + SQUARE_SIZE });
+    renderer_draw_rect(renderer, everything, RendererColor{ 0, 1, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, green) &&
+                        test_square_is(pixels.data(), 1, 1, black),
+               "an empty scissor cuts everything, an off-screen one is clamped");
+
+    // Changing the scissor starts a new draw; setting the same one or clearing twice doesn't.
+    RendererRect small = { 0, 0, 1, 1 };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_set_scissor(renderer, test_square(0, 0));
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_set_scissor(renderer, test_square(0, 0));
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_clear_scissor(renderer);
+    renderer_clear_scissor(renderer);
+    renderer_draw_rect(renderer, small, RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 4 && stats.draw_calls == 3,
+               "a scissor change starts a new draw, the same scissor doesn't");
+
+    // A new frame starts with no scissor.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, everything, RendererColor{ 1, 0, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 3, 3, red),
+               "a frame starts with no scissor");
+
+    renderer_destroy_texture(renderer, across);
 }

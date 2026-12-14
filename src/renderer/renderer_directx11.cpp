@@ -269,6 +269,7 @@ struct Directx11State
     ID3D11SamplerState* sampler;
     ID3D11BlendState* blend_states[BLEND_MODE_COUNT];
     ID3D11RasterizerState* rasterizer_state;
+    ID3D11RasterizerState* scissor_rasterizer_state;
     ID3D11Buffer* vertex_buffer;
     ID3D11Buffer* index_buffer;
     ID3D11Buffer* view_buffer;
@@ -321,6 +322,10 @@ struct Directx11State
     Directx11View uploaded_view;
     bool view_uploaded;
     RendererBlendMode batch_blend_mode;
+
+    // The scissor for quads recorded from now on, in render target pixels.
+    bool batch_scissor_enabled;
+    D3D11_RECT batch_scissor;
     uint32_t vertex_ring_quad_offset;
 
     RendererFrameStats frame_stats;
@@ -406,6 +411,7 @@ static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
                                                uint32_t* slot);
 static void directx11_flush(Directx11State* directx11);
 static uint32_t directx11_pack_color(RendererColor color);
+static LONG directx11_clamp_pixel(float value, int32_t size);
 static uint32_t directx11_pack_channel(float value);
 static bool directx11_check_result(Directx11State* directx11, HRESULT result, const char* action);
 static void directx11_release(IUnknown** object);
@@ -563,6 +569,7 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     directx11->batch_parameters = {};
     directx11->batch_view = directx11_screen_view(directx11->game_width, directx11->game_height);
     directx11->batch_blend_mode = RendererBlendMode::ALPHA;
+    directx11->batch_scissor_enabled = false;
     directx11->batch_map_failed = false;
 
     ID3D11RenderTargetView* target = directx11->has_game_target ? directx11->game_target
@@ -583,6 +590,53 @@ void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode)
     directx11_flush(directx11);
     directx11->batch_blend_mode = mode;
     directx11->batch_view.multiply_blend = mode == RendererBlendMode::MULTIPLY ? 1.0f : 0.0f;
+}
+
+void renderer_set_scissor(RendererState* renderer, RendererRect rect)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    // Whole pixels, kept inside the game image; an empty or negative rect cuts everything.
+    float right = rect.x + rect.width;
+    float bottom = rect.y + rect.height;
+    D3D11_RECT scissor = {};
+    scissor.left = directx11_clamp_pixel(rect.x, directx11->game_width);
+    scissor.top = directx11_clamp_pixel(rect.y, directx11->game_height);
+    scissor.right = directx11_clamp_pixel(right, directx11->game_width);
+    scissor.bottom = directx11_clamp_pixel(bottom, directx11->game_height);
+    if (scissor.right < scissor.left)
+    {
+        scissor.right = scissor.left;
+    }
+
+    if (scissor.bottom < scissor.top)
+    {
+        scissor.bottom = scissor.top;
+    }
+
+    bool same = directx11->batch_scissor_enabled &&
+                memcmp(&scissor, &directx11->batch_scissor, sizeof(scissor)) == 0;
+    if (same)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_scissor_enabled = true;
+    directx11->batch_scissor = scissor;
+}
+
+void renderer_clear_scissor(RendererState* renderer)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (!directx11->batch_scissor_enabled)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_scissor_enabled = false;
 }
 
 void renderer_set_camera(RendererState* renderer, const RendererCamera& camera)
@@ -1556,7 +1610,16 @@ static bool directx11_create_states(Directx11State* directx11)
 
     result = directx11->device->CreateRasterizerState(&rasterizer_description,
                                                       &directx11->rasterizer_state);
-    return directx11_check_result(directx11, result, "CreateRasterizerState");
+    if (!directx11_check_result(directx11, result, "CreateRasterizerState"))
+    {
+        return false;
+    }
+
+    // The same, but cutting off everything outside the scissor rectangle.
+    rasterizer_description.ScissorEnable = TRUE;
+    result = directx11->device->CreateRasterizerState(&rasterizer_description,
+                                                      &directx11->scissor_rasterizer_state);
+    return directx11_check_result(directx11, result, "Creating the scissor rasterizer state");
 }
 
 static bool directx11_create_buffers(Directx11State* directx11)
@@ -1778,6 +1841,7 @@ static void directx11_draw_game_to_window(Directx11State* directx11)
     directx11->batch_parameters = {};
     directx11->batch_view = directx11_screen_view(directx11->width, directx11->height);
     directx11->batch_blend_mode = RendererBlendMode::ALPHA;
+    directx11->batch_scissor_enabled = false;
 
     RendererState renderer = { directx11 };
     RendererRect target = { x, y, (float)directx11->game_width * scale,
@@ -2102,6 +2166,16 @@ static void directx11_flush(Directx11State* directx11)
     directx11->context->PSSetShader(shader->shader, nullptr, 0);
     uint32_t blend_mode = (uint32_t)directx11->batch_blend_mode;
     directx11->context->OMSetBlendState(directx11->blend_states[blend_mode], nullptr, ALL_SAMPLES);
+
+    if (directx11->batch_scissor_enabled)
+    {
+        directx11->context->RSSetState(directx11->scissor_rasterizer_state);
+        directx11->context->RSSetScissorRects(1, &directx11->batch_scissor);
+    }
+    else
+    {
+        directx11->context->RSSetState(directx11->rasterizer_state);
+    }
     directx11->context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, views);
     directx11->context->DrawIndexed(quad_count * INDICES_PER_QUAD, 0, (INT)first_vertex);
 
@@ -2117,6 +2191,23 @@ static uint32_t directx11_pack_color(RendererColor color)
            (directx11_pack_channel(color.green) << GREEN_SHIFT) |
            (directx11_pack_channel(color.blue) << BLUE_SHIFT) |
            (directx11_pack_channel(color.alpha) << ALPHA_SHIFT);
+}
+
+// Rounds a pixel edge to a whole pixel inside 0..size.
+static LONG directx11_clamp_pixel(float value, int32_t size)
+{
+    float rounded = floorf(value + HALF);
+    if (rounded < 0.0f)
+    {
+        return 0;
+    }
+
+    if (rounded > (float)size)
+    {
+        return (LONG)size;
+    }
+
+    return (LONG)rounded;
 }
 
 // Converts a 0-1 channel to a rounded byte, clamping values outside the range.
@@ -2189,6 +2280,7 @@ static void directx11_release_all(Directx11State* directx11)
     directx11_release((IUnknown**)&directx11->view_buffer);
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);
+    directx11_release((IUnknown**)&directx11->scissor_rasterizer_state);
     directx11_release((IUnknown**)&directx11->rasterizer_state);
     for (ID3D11BlendState*& blend_state : directx11->blend_states)
     {

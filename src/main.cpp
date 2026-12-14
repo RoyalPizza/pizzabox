@@ -53,6 +53,27 @@ constexpr RendererColor DEMO_GLOW_COLOR = { 1.0f, 0.6f, 0.2f };
 constexpr float DEMO_GLOW_SPEED = 2.0f;
 constexpr float DEMO_GLOW_MAX_ALPHA = 0.35f;
 
+// A screen-space panel in the bottom-right corner whose lines scroll up through a scissor.
+constexpr RendererRect DEMO_PANEL_RECT = { 456.0f, 248.0f, 176.0f, 104.0f };
+constexpr RendererColor DEMO_PANEL_COLOR = { 0.1f, 0.12f, 0.16f, 0.9f };
+constexpr float DEMO_PANEL_PADDING = 6.0f;
+constexpr float DEMO_PANEL_LINE_HEIGHT = 12.0f;
+constexpr float DEMO_PANEL_SCROLL_SPEED = 12.0f;
+constexpr RendererColor DEMO_PANEL_TEXT_COLOR = { 0.75f, 0.95f, 0.8f };
+constexpr const char* DEMO_PANEL_LINES[] = {
+    "SCISSOR CLIPS THIS LIST",
+    "BATCHED QUADS",
+    "CUSTOM SHADERS",
+    "CAMERA AND ZOOM",
+    "FIXED 640X360 GAME",
+    "FLIP AND ROTATE",
+    "ADDITIVE GLOW",
+    "MULTIPLY SHADOWS",
+    "ARROWS PAN, WHEEL ZOOMS",
+    "V TOGGLES VSYNC",
+};
+constexpr uint32_t DEMO_PANEL_LINE_COUNT = sizeof(DEMO_PANEL_LINES) / sizeof(DEMO_PANEL_LINES[0]);
+
 constexpr const char* MUSIC_PATH = "resources/audio/music_loop.wav";
 constexpr uint32_t SOUND_EFFECT_COUNT = 2;
 constexpr const char* SOUND_EFFECT_PATHS[SOUND_EFFECT_COUNT] = {
@@ -142,6 +163,7 @@ static void demo_update_stats(DemoStats* stats, const RendererState& renderer, d
 static void demo_update_camera(RendererCamera* camera,
                                const PlatformState& platform,
                                float delta_seconds);
+static void demo_draw_panel(RendererState* renderer, const Font& font, float seconds);
 static void demo_draw(RendererState* renderer,
                       const Font& font,
                       const GameState& game,
@@ -556,9 +578,39 @@ static void demo_draw(RendererState* renderer,
                             MOUSE_MARKER_SIZE };
     renderer_draw_rect(renderer, marker, MOUSE_MARKER_COLOR);
 
-    // The stats line stays put while the camera moves.
+    // The stats line and the panel stay put while the camera moves.
     renderer_set_screen_space(renderer);
+    demo_draw_panel(renderer, font, game.elapsed_seconds);
     font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
 
     renderer_end_frame(renderer);
+}
+
+// The list is drawn twice, one copy below the other, so it scrolls without a gap; the scissor
+// cuts off whatever is outside the panel's inner area.
+static void demo_draw_panel(RendererState* renderer, const Font& font, float seconds)
+{
+    renderer_draw_rect(renderer, DEMO_PANEL_RECT, DEMO_PANEL_COLOR);
+
+    RendererRect inner = DEMO_PANEL_RECT;
+    inner.x += DEMO_PANEL_PADDING;
+    inner.y += DEMO_PANEL_PADDING;
+    inner.width -= 2.0f * DEMO_PANEL_PADDING;
+    inner.height -= 2.0f * DEMO_PANEL_PADDING;
+
+    float list_height = (float)DEMO_PANEL_LINE_COUNT * DEMO_PANEL_LINE_HEIGHT;
+    float scroll = fmodf(seconds * DEMO_PANEL_SCROLL_SPEED, list_height);
+
+    renderer_set_scissor(renderer, inner);
+    for (uint32_t copy = 0; copy < 2; ++copy)
+    {
+        for (uint32_t line = 0; line < DEMO_PANEL_LINE_COUNT; ++line)
+        {
+            float y = inner.y - scroll + (float)copy * list_height +
+                      (float)line * DEMO_PANEL_LINE_HEIGHT;
+            font_draw_text(renderer, font, DEMO_PANEL_LINES[line], inner.x, y, 1.0f,
+                           DEMO_PANEL_TEXT_COLOR);
+        }
+    }
+    renderer_clear_scissor(renderer);
 }

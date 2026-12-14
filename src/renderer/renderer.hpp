@@ -167,6 +167,14 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
 // Draws after this blend with mode. Every frame starts with ALPHA.
 void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode);
 
+// Draws after this only show inside rect, given in game pixels (screen space, whatever the
+// camera). Anything outside is cut off, even half a sprite. For scrolling lists and text boxes.
+// Every frame starts with no scissor.
+void renderer_set_scissor(RendererState* renderer, RendererRect rect);
+
+// Draws after this show everywhere again.
+void renderer_clear_scissor(RendererState* renderer);
+
 // Draws after this are in world pixels seen through camera. Every frame starts in screen space.
 void renderer_set_camera(RendererState* renderer, const RendererCamera& camera);
 
