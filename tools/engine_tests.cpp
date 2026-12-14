@@ -34,6 +34,7 @@
 // Usage: engine_tests             every test
 //        engine_tests fuzz N      only the parser fuzzer, for N rounds (for long runs, e.g. under
 //                                 AddressSanitizer)
+//        engine_tests chaos N     only the renderer chaos test, with N different seeds
 
 constexpr int32_t WINDOW_SIZE = 64;
 constexpr uint32_t TEST_PIXEL = 0xff00ff00;
@@ -400,8 +401,9 @@ static TestResources test_measure_resources();
 static bool test_resources_grew_little(const TestResources& before, const TestResources& after,
                                        const char* what, uint32_t allowed_handles);
 static void test_renderer_chaos(TestRun* run, RendererState* renderer,
-                                const PlatformState& platform);
-static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup);
+                                const PlatformState& platform, uint64_t seed);
+static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup,
+                           uint64_t seed);
 static float test_random_float(uint64_t* state, float low, float high);
 static RendererColor test_random_color(uint64_t* state);
 static RendererRect test_random_rect(uint64_t* state);
@@ -480,7 +482,9 @@ int main(int argc, char** argv)
 {
     TestRun run = {};
     bool fuzz_only = argc == TEST_FUZZ_ARGUMENTS && strcmp(argv[1], "fuzz") == 0;
-    uint32_t fuzz_rounds = fuzz_only ? (uint32_t)strtoul(argv[2], nullptr, 10) : 0;
+    bool chaos_only = argc == TEST_FUZZ_ARGUMENTS && strcmp(argv[1], "chaos") == 0;
+    uint32_t long_rounds = argc == TEST_FUZZ_ARGUMENTS ? (uint32_t)strtoul(argv[2], nullptr, 10)
+                                                        : 0;
 
     PlatformState platform = {};
     PlatformDescription platform_description = {};
@@ -507,9 +511,16 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    if (fuzz_only)
+    if (fuzz_only || chaos_only)
     {
-        test_fuzz_parsers(&run, &renderer, fuzz_rounds);
+        for (uint32_t seed = 0; chaos_only && seed < long_rounds; ++seed)
+        {
+            test_renderer_chaos(&run, &renderer, platform, TEST_RANDOM_SEED + seed);
+        }
+        if (fuzz_only)
+        {
+            test_fuzz_parsers(&run, &renderer, long_rounds);
+        }
         renderer_shutdown(&renderer);
         platform_shutdown(&platform);
         log_output("%u checks, %u failed", run.checks, run.failures);
@@ -538,7 +549,7 @@ int main(int argc, char** argv)
     test_anti_aliasing(&run, &renderer, platform);
     test_gamma_correct(&run, &renderer, platform);
     test_renderer_misuse(&run, &renderer, platform);
-    test_renderer_chaos(&run, &renderer, platform);
+    test_renderer_chaos(&run, &renderer, platform, TEST_RANDOM_SEED);
     test_renderer_leaks(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
@@ -1370,9 +1381,9 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
 // The chaos run on the plain renderer, then on one with every opt-in feature: a fixed game size
 // scaled with FIT, 4x anti-aliasing and gamma correction. Leaves a plain renderer running.
 static void test_renderer_chaos(TestRun* run, RendererState* renderer,
-                                const PlatformState& platform)
+                                const PlatformState& platform, uint64_t seed)
 {
-    test_chaos_run(run, renderer, "plain");
+    test_chaos_run(run, renderer, "plain", seed);
 
     renderer_shutdown(renderer);
     RendererDescription description = {};
@@ -1388,7 +1399,7 @@ static void test_renderer_chaos(TestRun* run, RendererState* renderer,
     test_check(run, started, "a renderer with every opt-in feature starts");
     if (started)
     {
-        test_chaos_run(run, renderer, "every opt-in feature");
+        test_chaos_run(run, renderer, "every opt-in feature", seed);
     }
 
     test_check(run, test_restart_renderer(renderer, platform, 1),
@@ -1398,9 +1409,10 @@ static void test_renderer_chaos(TestRun* run, RendererState* renderer,
 // Random valid calls for many frames. Nothing may log a problem, crash or lose the device.
 // Render targets are never drawn into themselves and shader textures are never the current
 // target: those are refused with a warning on purpose.
-static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup)
+static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup,
+                           uint64_t seed)
 {
-    uint64_t state = TEST_RANDOM_SEED;
+    uint64_t state = seed;
     Font font = {};
     bool font_ready = font_init(&font, renderer);
     RendererTextureHandle textures[TEST_CHAOS_TEXTURES] = {};

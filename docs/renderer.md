@@ -267,6 +267,8 @@ Rules that keep it fast (each was a real bug or regression):
 - **Leak tests**: 40 renderer restarts in every mode with big textures and targets left for
   shutdown; memory, handles and GPU memory must stay put (driver memory moves by ~20 MB on its
   own, so the test looks twice).
+- `engine_tests chaos N`: only the chaos test, with N seeds (both setups each); run it in Debug,
+  where the Direct3D debug layer checks every call.
 - `engine_tests fuzz N`: only the parser fuzzer, N rounds. Build `engine_tests` with
   `/fsanitize=address` for long runs (500,000 rounds were clean on 2026-12-14); run it with
   `ASAN_OPTIONS=allocator_may_return_null=1`, since a test asks for an impossible arena.
