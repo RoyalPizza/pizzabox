@@ -318,6 +318,12 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height)
     return true;
 }
 
+void renderer_set_vsync(RendererState* renderer, bool vsync)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    directx11->vsync = vsync;
+}
+
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;

@@ -79,6 +79,9 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
 // Ignored when width or height is 0 (a minimized window).
 bool renderer_resize(RendererState* renderer, int32_t width, int32_t height);
 
+// Turns waiting for the display's refresh on or off, from the next frame.
+void renderer_set_vsync(RendererState* renderer, bool vsync);
+
 // Starts a frame and clears the screen to clear_color.
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
 

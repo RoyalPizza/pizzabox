@@ -185,14 +185,25 @@ int main()
     DemoStats stats = {};
     float step_accumulator = 0.0f;
     bool window_shown = false;
+    bool vsync = true;
+    bool vsync_key_was_down = false;
 
     while (true)
     {
         platform_poll_events(&platform);
-        if (platform_should_quit(platform))
+        if (platform_should_quit(platform) || platform_is_key_down(platform, PlatformKey::ESCAPE))
         {
             break;
         }
+
+        bool vsync_key_down = platform_is_key_down(platform, PlatformKey::V);
+        if (vsync_key_down && !vsync_key_was_down)
+        {
+            vsync = !vsync;
+            renderer_set_vsync(&renderer, vsync);
+            log_info("Vsync %s", vsync ? "on" : "off");
+        }
+        vsync_key_was_down = vsync_key_down;
 
         // A minimized window has nothing to draw: sleep until a message arrives.
         if (platform.width == 0 || platform.height == 0)

@@ -3,19 +3,77 @@
 #include "core/log.hpp"
 
 #include <windows.h>
+#include <windowsx.h>
 
 #include <stdint.h>
 
 constexpr int WIN32_MAX_TITLE_LENGTH = 256;
+constexpr uint32_t WIN32_VIRTUAL_KEY_COUNT = 256;
 constexpr const wchar_t* WIN32_WINDOW_CLASS_NAME = L"pizzabox_window_class";
+
+struct Win32KeyMapping
+{
+    WPARAM virtual_key;
+    PlatformKey key;
+};
+
+// Win32 virtual keys for the keys the platform reports. Letters and digits are their ASCII codes.
+constexpr Win32KeyMapping WIN32_KEY_MAPPINGS[] = {
+    { 'A', PlatformKey::A }, { 'B', PlatformKey::B }, { 'C', PlatformKey::C },
+    { 'D', PlatformKey::D }, { 'E', PlatformKey::E }, { 'F', PlatformKey::F },
+    { 'G', PlatformKey::G }, { 'H', PlatformKey::H }, { 'I', PlatformKey::I },
+    { 'J', PlatformKey::J }, { 'K', PlatformKey::K }, { 'L', PlatformKey::L },
+    { 'M', PlatformKey::M }, { 'N', PlatformKey::N }, { 'O', PlatformKey::O },
+    { 'P', PlatformKey::P }, { 'Q', PlatformKey::Q }, { 'R', PlatformKey::R },
+    { 'S', PlatformKey::S }, { 'T', PlatformKey::T }, { 'U', PlatformKey::U },
+    { 'V', PlatformKey::V }, { 'W', PlatformKey::W }, { 'X', PlatformKey::X },
+    { 'Y', PlatformKey::Y }, { 'Z', PlatformKey::Z },
+    { '0', PlatformKey::NUMBER_0 }, { '1', PlatformKey::NUMBER_1 },
+    { '2', PlatformKey::NUMBER_2 }, { '3', PlatformKey::NUMBER_3 },
+    { '4', PlatformKey::NUMBER_4 }, { '5', PlatformKey::NUMBER_5 },
+    { '6', PlatformKey::NUMBER_6 }, { '7', PlatformKey::NUMBER_7 },
+    { '8', PlatformKey::NUMBER_8 }, { '9', PlatformKey::NUMBER_9 },
+    { VK_SPACE, PlatformKey::SPACE }, { VK_RETURN, PlatformKey::ENTER },
+    { VK_ESCAPE, PlatformKey::ESCAPE }, { VK_TAB, PlatformKey::TAB },
+    { VK_BACK, PlatformKey::BACKSPACE },
+    { VK_LEFT, PlatformKey::LEFT }, { VK_RIGHT, PlatformKey::RIGHT },
+    { VK_UP, PlatformKey::UP }, { VK_DOWN, PlatformKey::DOWN },
+    { VK_SHIFT, PlatformKey::SHIFT }, { VK_CONTROL, PlatformKey::CONTROL },
+    { VK_MENU, PlatformKey::ALT },
+    { VK_F1, PlatformKey::F1 }, { VK_F2, PlatformKey::F2 }, { VK_F3, PlatformKey::F3 },
+    { VK_F4, PlatformKey::F4 }, { VK_F5, PlatformKey::F5 }, { VK_F6, PlatformKey::F6 },
+    { VK_F7, PlatformKey::F7 }, { VK_F8, PlatformKey::F8 }, { VK_F9, PlatformKey::F9 },
+    { VK_F10, PlatformKey::F10 }, { VK_F11, PlatformKey::F11 }, { VK_F12, PlatformKey::F12 },
+};
+
+static_assert(sizeof(WIN32_KEY_MAPPINGS) / sizeof(WIN32_KEY_MAPPINGS[0]) == PLATFORM_KEY_COUNT,
+              "every PlatformKey needs a Win32 mapping");
 
 // The window procedure has no user pointer, so it reaches the one window's state here.
 static PlatformState* window_platform;
 
+// Virtual key -> PlatformKey index + 1; 0 means the key isn't reported. Built at init.
+static uint8_t virtual_key_to_platform_key[WIN32_VIRTUAL_KEY_COUNT];
+
 static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+static void win32_set_key(WPARAM virtual_key, bool down);
+static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
 
 bool platform_init(PlatformState* platform, const PlatformDescription& description)
 {
+    // Without this, Windows draws the game at 100% and stretches the window on scaled displays,
+    // which blurs pixel art. Fails harmlessly if a manifest already set it.
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    {
+        log_info("DPI awareness was already set; leaving it");
+    }
+
+    for (uint32_t index = 0; index < PLATFORM_KEY_COUNT; ++index)
+    {
+        WPARAM virtual_key = WIN32_KEY_MAPPINGS[index].virtual_key;
+        virtual_key_to_platform_key[virtual_key] = (uint8_t)WIN32_KEY_MAPPINGS[index].key + 1;
+    }
+
     window_platform = platform;
     platform->instance_handle = GetModuleHandleW(nullptr);
     platform->quit_requested = false;
@@ -23,7 +81,6 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     platform->height = description.height;
 
     WNDCLASSW window_class = {};
-    window_class.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     window_class.lpfnWndProc = win32_window_proc;
     window_class.hInstance = (HINSTANCE)platform->instance_handle;
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -94,6 +151,8 @@ void platform_show_window(PlatformState* platform)
 void platform_poll_events(PlatformState* platform)
 {
     MSG message = {};
+    platform->input.mouse_wheel = 0.0f;
+
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
     {
         if (message.message == WM_QUIT)
@@ -114,6 +173,16 @@ void platform_wait_for_events(PlatformState* platform)
     }
 
     platform_poll_events(platform);
+}
+
+bool platform_is_key_down(const PlatformState& platform, PlatformKey key)
+{
+    return platform.input.key_down[(uint32_t)key];
+}
+
+bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseButton button)
+{
+    return platform.input.mouse_button_down[(uint32_t)button];
 }
 
 bool platform_should_quit(const PlatformState& platform)
@@ -149,6 +218,11 @@ void platform_shutdown(PlatformState* platform)
         platform->window_handle = nullptr;
     }
 
+    if (!UnregisterClassW(WIN32_WINDOW_CLASS_NAME, (HINSTANCE)platform->instance_handle))
+    {
+        log_warning("UnregisterClassW failed (%lu)", GetLastError());
+    }
+
     window_platform = nullptr;
 }
 
@@ -171,7 +245,110 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
                 window_platform->height = HIWORD(lparam);
             }
             return 0;
+
+        // Alt and F10 arrive as system keys. They still go to DefWindowProc after, so
+        // Alt+F4 keeps working.
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            win32_set_key(wparam, true);
+            break;
+
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            win32_set_key(wparam, false);
+            break;
+
+        // Keys released while another window has focus never send a key up.
+        case WM_KILLFOCUS:
+            if (window_platform)
+            {
+                window_platform->input = {};
+            }
+            break;
+
+        case WM_MOUSEMOVE:
+            if (window_platform)
+            {
+                window_platform->input.mouse_x = GET_X_LPARAM(lparam);
+                window_platform->input.mouse_y = GET_Y_LPARAM(lparam);
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN:
+            win32_set_mouse_button(PlatformMouseButton::LEFT, true, hwnd);
+            return 0;
+
+        case WM_LBUTTONUP:
+            win32_set_mouse_button(PlatformMouseButton::LEFT, false, hwnd);
+            return 0;
+
+        case WM_RBUTTONDOWN:
+            win32_set_mouse_button(PlatformMouseButton::RIGHT, true, hwnd);
+            return 0;
+
+        case WM_RBUTTONUP:
+            win32_set_mouse_button(PlatformMouseButton::RIGHT, false, hwnd);
+            return 0;
+
+        case WM_MBUTTONDOWN:
+            win32_set_mouse_button(PlatformMouseButton::MIDDLE, true, hwnd);
+            return 0;
+
+        case WM_MBUTTONUP:
+            win32_set_mouse_button(PlatformMouseButton::MIDDLE, false, hwnd);
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            if (window_platform)
+            {
+                short delta = GET_WHEEL_DELTA_WPARAM(wparam);
+                window_platform->input.mouse_wheel += (float)delta / (float)WHEEL_DELTA;
+            }
+            return 0;
     }
 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static void win32_set_key(WPARAM virtual_key, bool down)
+{
+    if (!window_platform || virtual_key >= WIN32_VIRTUAL_KEY_COUNT)
+    {
+        return;
+    }
+
+    uint8_t mapped = virtual_key_to_platform_key[virtual_key];
+    if (mapped != 0)
+    {
+        window_platform->input.key_down[mapped - 1] = down;
+    }
+}
+
+// Holding a button captures the mouse, so a drag that leaves the window still gets its release.
+static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd)
+{
+    if (!window_platform)
+    {
+        return;
+    }
+
+    PlatformInput* input = &window_platform->input;
+    input->mouse_button_down[(uint32_t)button] = down;
+
+    if (down)
+    {
+        SetCapture(hwnd);
+        return;
+    }
+
+    bool any_down = false;
+    for (bool button_down : input->mouse_button_down)
+    {
+        any_down = any_down || button_down;
+    }
+
+    if (!any_down)
+    {
+        ReleaseCapture();
+    }
 }

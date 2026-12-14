@@ -76,6 +76,8 @@
 - Release builds use `/GL` + `/LTCG`.
 - GPU frame time (timestamp queries) on the stats line and in the benchmark.
 - The window stays hidden until the first frame is drawn. Startup is about 0.7-2.3 s, almost all of it the laptop's NVIDIA GPU waking up (0.6-1.7 s) and XAudio2 starting (0.1-0.6 s); shaders compile in 5 ms.
+- Platform: per-monitor DPI aware (no blurry stretching on scaled displays); raw keyboard and mouse state (`platform_is_key_down`, `platform_is_mouse_button_down`, mouse position and wheel). Pressed/released and action mapping belong to the game layer and are not built yet.
+- Demo: Escape quits, V toggles vsync.
 - Known: on this laptop (locked screen, hybrid GPU) the GPU occasionally stalls ~0.5 s, usually when load jumps. It happens inside the driver, not the engine.
 
 | Scene | Before | After |
