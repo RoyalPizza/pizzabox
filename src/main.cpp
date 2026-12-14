@@ -78,6 +78,19 @@ struct DemoMinimap
     RendererShaderHandle shader;
 };
 
+// A flag on a pole at the top of the world: a grid mesh of the blue block, rippling with time,
+// held still where it meets the pole.
+constexpr RendererRect DEMO_FLAG_RECT = { 380.0f, 30.0f, 96.0f, 48.0f };
+constexpr RendererRect DEMO_POLE_RECT = { 376.0f, 26.0f, 4.0f, 90.0f };
+constexpr RendererColor DEMO_POLE_COLOR = { 0.6f, 0.5f, 0.4f };
+constexpr uint32_t DEMO_FLAG_COLUMNS = 12;
+constexpr uint32_t DEMO_FLAG_ROWS = 4;
+constexpr uint32_t DEMO_FLAG_VERTICES = (DEMO_FLAG_COLUMNS + 1) * (DEMO_FLAG_ROWS + 1);
+constexpr uint32_t DEMO_FLAG_INDICES = DEMO_FLAG_COLUMNS * DEMO_FLAG_ROWS * 6;
+constexpr float DEMO_FLAG_WAVE_HEIGHT = 5.0f;
+constexpr float DEMO_FLAG_WAVE_SPEED = 4.0f;
+constexpr float DEMO_FLAG_WAVE_LENGTH = 7.0f;
+
 // A screen-space panel in the bottom-right corner whose lines scroll up through a scissor.
 constexpr RendererRect DEMO_PANEL_RECT = { 456.0f, 248.0f, 176.0f, 104.0f };
 constexpr RendererColor DEMO_PANEL_COLOR = { 0.1f, 0.12f, 0.16f, 0.9f };
@@ -189,6 +202,7 @@ static void demo_update_camera(RendererCamera* camera,
                                const PlatformState& platform,
                                float delta_seconds);
 static void demo_draw_panel(RendererState* renderer, const Font& font, float seconds);
+static void demo_draw_flag(RendererState* renderer, RendererTextureHandle texture, float seconds);
 static void demo_draw(RendererState* renderer,
                       const Font& font,
                       const GameState& game,
@@ -653,6 +667,8 @@ static void demo_draw_world(RendererState* renderer,
     {
         font_draw_text(renderer, font, text.text, text.x, text.y, text.scale, text.color);
     }
+
+    demo_draw_flag(renderer, textures[DEMO_SHADED_TEXTURE], game.elapsed_seconds);
 }
 
 // A soft-edged white circle filling the texture, for the round_mask shader. SMOOTH, so the edge
@@ -749,4 +765,57 @@ static void demo_draw_panel(RendererState* renderer, const Font& font, float sec
         }
     }
     renderer_clear_scissor(renderer);
+}
+
+// The flag is a grid of vertices; each moves up and down on a wave that grows from the pole
+// outward, and each grid cell is two triangles.
+static void demo_draw_flag(RendererState* renderer, RendererTextureHandle texture, float seconds)
+{
+    renderer_draw_rect(renderer, DEMO_POLE_RECT, DEMO_POLE_COLOR);
+
+    RendererVertex vertices[DEMO_FLAG_VERTICES];
+    uint16_t indices[DEMO_FLAG_INDICES];
+    uint32_t stride = DEMO_FLAG_COLUMNS + 1;
+
+    for (uint32_t row = 0; row <= DEMO_FLAG_ROWS; ++row)
+    {
+        for (uint32_t column = 0; column <= DEMO_FLAG_COLUMNS; ++column)
+        {
+            float u = (float)column / (float)DEMO_FLAG_COLUMNS;
+            float v = (float)row / (float)DEMO_FLAG_ROWS;
+            float wave = sinf(seconds * DEMO_FLAG_WAVE_SPEED - u * DEMO_FLAG_WAVE_LENGTH);
+
+            RendererVertex& vertex = vertices[row * stride + column];
+            vertex.x = DEMO_FLAG_RECT.x + u * DEMO_FLAG_RECT.width;
+            vertex.y = DEMO_FLAG_RECT.y + v * DEMO_FLAG_RECT.height +
+                       wave * DEMO_FLAG_WAVE_HEIGHT * u;
+            vertex.u = u;
+            vertex.v = v;
+
+            // Darker in the wave's troughs, like folds catching less light.
+            float shade = 0.8f + 0.2f * wave;
+            vertex.color = RendererColor{ shade, shade, shade, 1.0f };
+        }
+    }
+
+    uint32_t index = 0;
+    for (uint32_t row = 0; row < DEMO_FLAG_ROWS; ++row)
+    {
+        for (uint32_t column = 0; column < DEMO_FLAG_COLUMNS; ++column)
+        {
+            uint16_t top_left = (uint16_t)(row * stride + column);
+            uint16_t top_right = (uint16_t)(top_left + 1);
+            uint16_t bottom_left = (uint16_t)(top_left + stride);
+            uint16_t bottom_right = (uint16_t)(bottom_left + 1);
+            indices[index++] = top_left;
+            indices[index++] = top_right;
+            indices[index++] = bottom_right;
+            indices[index++] = top_left;
+            indices[index++] = bottom_right;
+            indices[index++] = bottom_left;
+        }
+    }
+
+    renderer_draw_mesh(renderer, texture, vertices, DEMO_FLAG_VERTICES, indices,
+                       DEMO_FLAG_INDICES);
 }

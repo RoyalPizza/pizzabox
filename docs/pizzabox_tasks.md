@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 16: Meshes
+**Status:** Done.
+
+- `renderer_draw_mesh(texture, vertices, vertex_count, indices, index_count)` with `RendererVertex` (x, y, u, v, color). Texture 0 is untextured. A triangle with an index past the vertices is skipped with a warning. Triangles ride the quad batch (a quad with two equal corners), so camera, shaders, blend modes, scissor and render targets all apply.
+- Demo: a waving flag, a 12x4 grid mesh.
+- Tests: textured and vertex-colored meshes read back, bad indices, batching, camera, invalid texture (125 checks).
+
 ## Goal 15: Shader Textures (Masks)
 **Status:** Done.
 

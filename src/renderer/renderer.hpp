@@ -129,6 +129,17 @@ enum class RendererBlendMode
     PREMULTIPLIED_ALPHA,
 };
 
+// A mesh corner: where it goes, which point of the texture it shows (0 to 1 across the whole
+// texture) and a color multiplied with the texture, blended across each triangle.
+struct RendererVertex
+{
+    float x;
+    float y;
+    float u;
+    float v;
+    RendererColor color = { 1.0f, 1.0f, 1.0f, 1.0f };
+};
+
 // Part of a texture drawn into a rectangle, optionally flipped and rotated.
 struct RendererSprite
 {
@@ -281,6 +292,17 @@ void renderer_set_shader_textures(RendererState* renderer,
 
 // Draws a sprite: flipped, rotated and tinted as it says. Ignores invalid texture handles.
 void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite);
+
+// Draws triangles: every 3 indices pick 3 of the vertices. For skeletal animation, squash and
+// stretch, ropes, curved terrain. texture 0 draws untextured (vertex colors only); another invalid
+// handle draws nothing. A triangle with an index past vertex_count is skipped. Meshes batch with
+// everything else, in order.
+void renderer_draw_mesh(RendererState* renderer,
+                        RendererTextureHandle texture,
+                        const RendererVertex* vertices,
+                        uint32_t vertex_count,
+                        const uint16_t* indices,
+                        uint32_t index_count);
 
 // Releases a texture. Ignores invalid handles.
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture);

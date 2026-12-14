@@ -44,6 +44,7 @@ constexpr uint32_t BATCH_TEXTURE_SLOTS = 8;
 constexpr uint32_t SHADER_TEXTURE_FIRST_SLOT = BATCH_TEXTURE_SLOTS;
 constexpr uint32_t ALL_TEXTURE_SLOTS = BATCH_TEXTURE_SLOTS + RENDERER_SHADER_TEXTURE_COUNT;
 constexpr uint32_t VERTICES_PER_QUAD = 4;
+constexpr uint32_t TRIANGLE_CORNERS = 3;
 constexpr uint32_t INDICES_PER_QUAD = 6;
 
 // 16-bit indices reach 65536 vertices, which is 16384 quads.
@@ -228,6 +229,7 @@ struct Directx11State
     int32_t target_width;
     int32_t target_height;
     bool warned_self_draw;
+    bool warned_mesh_index;
     bool tearing_supported;
     bool device_lost;
 
@@ -515,6 +517,7 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     directx11->target_width = directx11->game_width;
     directx11->target_height = directx11->game_height;
     directx11->warned_self_draw = false;
+    directx11->warned_mesh_index = false;
 
     ID3D11RenderTargetView* target = directx11_current_target_view(directx11);
     directx11_bind_pipeline(directx11, target, directx11->game_width, directx11->game_height);
@@ -1024,6 +1027,64 @@ void renderer_draw_sprite(RendererState* renderer, const RendererSprite& sprite)
     vertices[1] = { corners[1].x, corners[1].y, u_right, v_top, packed, slot };
     vertices[2] = { corners[2].x, corners[2].y, u_right, v_bottom, packed, slot };
     vertices[3] = { corners[3].x, corners[3].y, u_left, v_bottom, packed, slot };
+}
+
+void renderer_draw_mesh(RendererState* renderer,
+                        RendererTextureHandle texture,
+                        const RendererVertex* vertices,
+                        uint32_t vertex_count,
+                        const uint16_t* indices,
+                        uint32_t index_count)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    RendererTextureHandle used = texture;
+    if (texture.value == 0)
+    {
+        used = directx11->white_texture;
+    }
+    else if (!directx11_find_texture(directx11, texture))
+    {
+        return;
+    }
+
+    // Each triangle is a quad whose last two corners are the same point, so meshes go through the
+    // same batch as everything else.
+    for (uint32_t first = 0; first + TRIANGLE_CORNERS <= index_count; first += TRIANGLE_CORNERS)
+    {
+        uint16_t a = indices[first];
+        uint16_t b = indices[first + 1];
+        uint16_t c = indices[first + 2];
+        if (a >= vertex_count || b >= vertex_count || c >= vertex_count)
+        {
+            if (!directx11->warned_mesh_index)
+            {
+                log_warning("Skipping mesh triangles with an index past the vertices");
+                directx11->warned_mesh_index = true;
+            }
+            continue;
+        }
+
+        uint32_t slot = 0;
+        Directx11Vertex* corners = directx11_reserve_quad(directx11, used.value, &slot);
+        if (!corners)
+        {
+            return;
+        }
+
+        const RendererVertex& first_corner = vertices[a];
+        const RendererVertex& second_corner = vertices[b];
+        const RendererVertex& third_corner = vertices[c];
+        uint32_t third_color = directx11_pack_color(third_corner.color);
+
+        corners[0] = { first_corner.x, first_corner.y, first_corner.u, first_corner.v,
+                       directx11_pack_color(first_corner.color), slot };
+        corners[1] = { second_corner.x, second_corner.y, second_corner.u, second_corner.v,
+                       directx11_pack_color(second_corner.color), slot };
+        corners[2] = { third_corner.x, third_corner.y, third_corner.u, third_corner.v,
+                       third_color, slot };
+        corners[3] = corners[2];
+    }
 }
 
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture)

@@ -91,6 +91,10 @@ constexpr const char* SWIZZLE_SHADER = "obj/test-shaders/swizzle.cso";
 constexpr const char* MASK_SHADER = "obj/test-shaders/mask.cso";
 constexpr const char* SHADER_TEXTURE_SHADER = "obj/test-shaders/shader_texture.cso";
 
+// Mesh tests: a quad as two triangles, corners top-left, top-right, bottom-right, bottom-left.
+constexpr uint16_t QUAD_INDICES[] = { 0, 1, 2, 0, 2, 3 };
+constexpr uint16_t BAD_INDICES[] = { 0, 1, 2, 0, 2, 9 };
+
 // The mask: white on the left keeps, black on the right cuts.
 constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
@@ -135,6 +139,7 @@ static void test_scissor(TestRun* run, RendererState* renderer);
 static void test_render_targets(TestRun* run, RendererState* renderer);
 static void test_smooth_textures(TestRun* run, RendererState* renderer);
 static void test_shader_textures(TestRun* run, RendererState* renderer);
+static void test_meshes(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run, RendererState* renderer, const PlatformState& platform);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
@@ -182,6 +187,7 @@ int main()
     test_render_targets(&run, &renderer);
     test_smooth_textures(&run, &renderer);
     test_shader_textures(&run, &renderer);
+    test_meshes(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
@@ -1349,4 +1355,91 @@ static void test_shader_textures(TestRun* run, RendererState* renderer)
     renderer_destroy_texture(renderer, mask);
     renderer_destroy_shader(renderer, show_shader);
     renderer_destroy_shader(renderer, mask_shader);
+}
+
+static void test_meshes(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    uint32_t quad_index_count = sizeof(QUAD_INDICES) / sizeof(QUAD_INDICES[0]);
+
+    RendererTextureDescription across_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureHandle across = renderer_create_texture(renderer, across_description);
+
+    // A textured quad two squares wide: red half, green half.
+    float wide = 2 * SQUARE_SIZE;
+    RendererVertex textured[] = {
+        { 0, 0, 0, 0 },
+        { wide, 0, 1, 0 },
+        { wide, SQUARE_SIZE, 1, 1 },
+        { 0, SQUARE_SIZE, 0, 1 },
+    };
+
+    // An untextured quad on the second row, red on the left fading to blue on the right.
+    RendererColor left = { 1, 0, 0 };
+    RendererColor right = { 0, 0, 1 };
+    float row = SQUARE_SIZE;
+    float full = (float)WINDOW_SIZE;
+    RendererVertex fading[] = {
+        { 0, row, 0, 0, left },
+        { full, row, 0, 0, right },
+        { full, row + SQUARE_SIZE, 0, 0, right },
+        { 0, row + SQUARE_SIZE, 0, 0, left },
+    };
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_mesh(renderer, across, textured, 4, QUAD_INDICES, quad_index_count);
+    renderer_draw_mesh(renderer, RendererTextureHandle{}, fading, 4, QUAD_INDICES,
+                       quad_index_count);
+    renderer_draw_rect(renderer, test_square(3, 3), RendererColor{ 0, 1, 0 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, green) &&
+                        test_square_is(pixels.data(), 2, 0, black),
+               "a textured mesh draws its texture where its vertices say");
+
+    int32_t middle = WINDOW_SIZE / 2;
+    int32_t fading_row = (int32_t)row + SQUARE_CENTER;
+    const uint8_t* mixed = pixels.data() + (fading_row * WINDOW_SIZE + middle) *
+                                               RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && mixed[0] > MIDDLE_LOW && mixed[0] < MIDDLE_HIGH &&
+                        mixed[2] > MIDDLE_LOW && mixed[2] < MIDDLE_HIGH && mixed[1] == 0,
+               "vertex colors blend across an untextured mesh");
+    test_check(run, stats.draw_calls == 1, "meshes batch with other quads");
+
+    // A bad index skips its triangle only: the top-right half of the quad stays.
+    log_info("The next warning is expected: the test gives a mesh a bad index");
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_mesh(renderer, across, textured, 4, BAD_INDICES, quad_index_count);
+    renderer_end_frame(renderer);
+    stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 1, "a triangle with a bad index is skipped, the rest drawn");
+
+    // The camera applies to meshes like everything else.
+    RendererVertex spot[] = {
+        { CAMERA_SPOT, CAMERA_SPOT, 0, 0, left },
+        { CAMERA_SPOT + SQUARE_SIZE, CAMERA_SPOT, 0, 0, left },
+        { CAMERA_SPOT + SQUARE_SIZE, CAMERA_SPOT + SQUARE_SIZE, 0, 0, left },
+        { CAMERA_SPOT, CAMERA_SPOT + SQUARE_SIZE, 0, 0, left },
+    };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_camera(renderer, RendererCamera{ CAMERA_SPOT, CAMERA_SPOT, 1.0f });
+    renderer_draw_mesh(renderer, RendererTextureHandle{}, spot, 4, QUAD_INDICES,
+                       quad_index_count);
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 2, 2, red),
+               "the camera applies to meshes");
+
+    // An invalid texture draws nothing.
+    RendererTextureHandle stale = across;
+    renderer_destroy_texture(renderer, across);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_mesh(renderer, stale, textured, 4, QUAD_INDICES, quad_index_count);
+    renderer_end_frame(renderer);
+    stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 0, "a mesh with an invalid texture draws nothing");
 }
