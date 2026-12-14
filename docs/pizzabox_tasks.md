@@ -110,7 +110,8 @@ Bugs and reliability:
    The fixes were a window thread (a lock, and window calls handed across threads) or running a
    frame from a timer inside the window procedure (a callback, against the C++ standard).
 2. **Presses shorter than one frame are lost.** The game only sees "down now", so a key that
-   goes down and up between two polls is never seen (measured).
+   goes down and up between two polls is never seen (measured). **Decided: won't fix.** The
+   window is one frame (about 8 ms at 120 fps); a human tap lasts 50-100 ms.
 3. **DPI.** Window borders are sized with the main monitor's DPI, not the DPI of the monitor the
    window opens on, and `WM_DPICHANGED` is ignored. On a 150% monitor a 1280x720 window gets a
    1274x703 client area, and the demo's 640x360 game drops from 2x to 1x with big black bars.
