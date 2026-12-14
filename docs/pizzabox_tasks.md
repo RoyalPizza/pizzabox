@@ -94,14 +94,19 @@
 | text 20k chars | 198.8 ms | 0.33 ms |
 
 ## Goal 24: Overnight Testing Of Platform, Renderer And What They Use
-**Status:** Done (2026-12-14, overnight). 153 checks at the start of Goal 23, 352 now.
+**Status:** Done (2026-12-14, overnight). 153 checks at the start of Goal 23, 369 now.
 
 How it was tested: three independent code reviews (renderer; platform and input; arena,
 resources and parsers), a fourth on the night's own fixes, AddressSanitizer builds of the tests,
 the benchmark and the game, MSVC static analysis (`/analyze`), randomized chaos and storm tests,
 leak tests, a 500,000-round parser fuzz, 1000-seed chaos runs in Debug with the Direct3D debug
 layer, and 15- and 5-minute soaks of the real game (Release, and AddressSanitizer) under random
-posted input, with the window's pixels read back.
+posted input, with the window's pixels read back. A fifth review went through the tests
+themselves: 17 checks that could not fail (frame-start resets tested after frames already in
+the default state, refusals passing for another reason, pixel checks an empty frame passed)
+were made to fail when the behavior breaks, and the untested behavior it listed got tests
+(arena marks, shader loading, a full texture table, timing, wheel totals, closing the window,
+vsync, GPU timings). Every fix was also checked by running its new test against the old code.
 
 Bugs found and fixed (each with a test that fails without the fix):
 
@@ -139,10 +144,15 @@ Bugs found and fixed (each with a test that fails without the fix):
 Found, not fixed (outside the engine): SDL 3.4.22 leaks one handle per start and stop of its
 joystick part (Goal 23, item 8).
 
-Checked and clean: 500,000 damaged packs, PPMs and WAVs under AddressSanitizer; the benchmark
+Checked and clean: 2000 chaos runs (1000 seeds, plain and every opt-in feature) in Debug with
+no problem logged; 500,000 damaged packs, PPMs and WAVs under AddressSanitizer; the benchmark
 under AddressSanitizer, plain and with 4x MSAA and gamma; the game under AddressSanitizer for 5
 minutes of random input; 15 minutes of random input on the Release game (memory and handles
-flat, window drawing throughout, clean exit); 300 renderer restarts (memory bounded).
+flat, window drawing throughout, clean exit); 300 renderer restarts (memory bounded); the
+full suite under AddressSanitizer; MSVC `/analyze` (only false alarms left).
+
+Still needs a person at the machine (the screen was locked all night): entering exclusive
+fullscreen, real controllers, frame pacing with vsync.
 
 ## Goal 23: Platform Layer Audit
 **Status:** Done (2026-12-14). How it all works: `docs/platform.md`. Items marked **Reconsider later** are listed under Open Decisions.
