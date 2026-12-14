@@ -2,6 +2,7 @@
 #include "core/game.hpp"
 #include "core/log.hpp"
 #include "platform/platform.hpp"
+#include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
 #include "resources/resource_manager.hpp"
 #include "ui/font.hpp"
@@ -13,6 +14,19 @@
 constexpr const char* WINDOW_TITLE = "pizzabox";
 constexpr int32_t WINDOW_WIDTH = 1280;
 constexpr int32_t WINDOW_HEIGHT = 720;
+
+// The demo draws at half the window size, so every game pixel shows as 2x2 window pixels.
+constexpr int32_t GAME_WIDTH = 640;
+constexpr int32_t GAME_HEIGHT = 360;
+
+// Arrows or WASD pan the camera; the mouse wheel zooms in whole steps.
+constexpr float CAMERA_PAN_SPEED = 200.0f;
+constexpr float CAMERA_MIN_ZOOM = 1.0f;
+constexpr float CAMERA_MAX_ZOOM = 4.0f;
+constexpr RendererPoint CAMERA_START = { 320.0f, 180.0f };
+constexpr float MOUSE_MARKER_SIZE = 3.0f;
+constexpr float MOUSE_MARKER_HALF = MOUSE_MARKER_SIZE / 2.0f;
+constexpr RendererColor MOUSE_MARKER_COLOR = { 1.0f, 0.9f, 0.2f };
 
 constexpr uint64_t MEGABYTE = 1024ull * 1024ull;
 constexpr uint64_t PERMANENT_ARENA_SIZE = 64 * MEGABYTE;
@@ -41,9 +55,9 @@ constexpr float MAX_FRAME_SECONDS = 0.25f;
 // The stats line in the top-left corner, refreshed a few times a second so it stays readable.
 constexpr float STATS_REFRESH_SECONDS = 0.25f;
 constexpr uint32_t STATS_TEXT_LENGTH = 96;
-constexpr float STATS_X = 8.0f;
-constexpr float STATS_Y = 8.0f;
-constexpr float STATS_SCALE = 2.0f;
+constexpr float STATS_X = 4.0f;
+constexpr float STATS_Y = 4.0f;
+constexpr float STATS_SCALE = 1.0f;
 constexpr RendererColor STATS_COLOR = { 0.8f, 0.85f, 0.9f };
 constexpr double MILLISECONDS_PER_SECOND = 1000.0;
 
@@ -64,18 +78,18 @@ struct DemoText
 
 constexpr uint32_t DEMO_TEXTURE_COUNT = 3;
 constexpr DemoTexture DEMO_TEXTURES[DEMO_TEXTURE_COUNT] = {
-    { "resources/textures/block_red.ppm", { 160.0f, 220.0f, 192.0f, 192.0f } },
-    { "resources/textures/block_green.ppm", { 544.0f, 220.0f, 192.0f, 192.0f } },
-    { "resources/textures/block_blue.ppm", { 928.0f, 220.0f, 192.0f, 192.0f } },
+    { "resources/textures/block_red.ppm", { 80.0f, 110.0f, 96.0f, 96.0f } },
+    { "resources/textures/block_green.ppm", { 272.0f, 110.0f, 96.0f, 96.0f } },
+    { "resources/textures/block_blue.ppm", { 464.0f, 110.0f, 96.0f, 96.0f } },
 };
 
 // The triangle's corners in pixels around its center, before rotation.
 constexpr uint32_t TRIANGLE_CORNERS = 3;
-constexpr RendererPoint DEMO_TRIANGLE_CENTER = { 640.0f, 360.0f };
+constexpr RendererPoint DEMO_TRIANGLE_CENTER = { 320.0f, 180.0f };
 constexpr RendererPoint DEMO_TRIANGLE_POINTS[TRIANGLE_CORNERS] = {
-    { 0.0f, -200.0f },
-    { 350.0f, 160.0f },
-    { -350.0f, 160.0f },
+    { 0.0f, -100.0f },
+    { 175.0f, 80.0f },
+    { -175.0f, 80.0f },
 };
 constexpr RendererColor DEMO_TRIANGLE_COLORS[TRIANGLE_CORNERS] = {
     { 1.0f, 0.0f, 0.0f },
@@ -84,9 +98,9 @@ constexpr RendererColor DEMO_TRIANGLE_COLORS[TRIANGLE_CORNERS] = {
 };
 
 constexpr DemoText DEMO_TEXTS[] = {
-    { "HELLO WORLD", 112.0f, 72.0f, 8.0f, { 1.0f, 0.92f, 0.32f } },
-    { "HELLO WORLD", 420.0f, 520.0f, 4.0f, { 0.38f, 0.86f, 1.0f } },
-    { "HELLO WORLD", 760.0f, 600.0f, 3.0f, { 0.9f, 0.5f, 1.0f } },
+    { "HELLO WORLD", 56.0f, 36.0f, 4.0f, { 1.0f, 0.92f, 0.32f } },
+    { "HELLO WORLD", 210.0f, 260.0f, 2.0f, { 0.38f, 0.86f, 1.0f } },
+    { "HELLO WORLD", 380.0f, 300.0f, 1.0f, { 0.9f, 0.5f, 1.0f } },
 };
 
 struct DemoAudio
@@ -112,12 +126,17 @@ static bool demo_load_sound(ResourceManager* resources, const char* path, AudioS
 static bool demo_load_audio(ResourceManager* resources, DemoAudio* demo_audio);
 static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float delta_seconds);
 static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds);
+static void demo_update_camera(RendererCamera* camera,
+                               const PlatformState& platform,
+                               float delta_seconds);
 static void demo_draw(RendererState* renderer,
                       const Font& font,
                       const GameState& game,
                       float step_blend,
                       const RendererTextureHandle* textures,
                       RendererShaderHandle shimmer,
+                      const RendererCamera& camera,
+                      RendererPoint mouse_world,
                       const DemoStats& stats);
 
 int main()
@@ -140,6 +159,8 @@ int main()
     renderer_description.width = platform.width;
     renderer_description.height = platform.height;
     renderer_description.vsync = true;
+    renderer_description.game_width = GAME_WIDTH;
+    renderer_description.game_height = GAME_HEIGHT;
 
     if (!renderer_init(&renderer, renderer_description))
     {
@@ -196,6 +217,7 @@ int main()
     DemoStats stats = {};
     float step_accumulator = 0.0f;
     bool window_shown = false;
+    RendererCamera camera = { CAMERA_START.x, CAMERA_START.y, CAMERA_MIN_ZOOM };
     bool vsync = true;
     bool vsync_key_was_down = false;
 
@@ -254,9 +276,21 @@ int main()
 
         demo_update_audio(&audio, &demo_audio, delta_seconds);
         demo_update_stats(&stats, renderer, delta_seconds);
+        demo_update_camera(&camera, platform, delta_seconds);
+
+        // The mouse is in window pixels: undo the scaling to game pixels, then the camera.
+        int32_t game_width = 0;
+        int32_t game_height = 0;
+        renderer_get_game_size(renderer, &game_width, &game_height);
+        RendererPoint mouse_window = { (float)platform.input.mouse_x,
+                                       (float)platform.input.mouse_y };
+        RendererPoint mouse_game = renderer_window_to_game(renderer, mouse_window);
+        RendererPoint mouse_world = camera_game_to_world(camera, game_width, game_height,
+                                                         mouse_game);
 
         float step_blend = step_accumulator / GAME_STEP_SECONDS;
-        demo_draw(&renderer, font, game, step_blend, textures, shimmer, stats);
+        demo_draw(&renderer, font, game, step_blend, textures, shimmer, camera, mouse_world,
+                  stats);
 
         // The window stays hidden until the first frame is ready, so it never shows up blank.
         if (!window_shown)
@@ -382,15 +416,60 @@ static void demo_update_stats(DemoStats* stats, const RendererState& renderer, d
     stats->seconds_until_refresh = STATS_REFRESH_SECONDS;
 }
 
+static void demo_update_camera(RendererCamera* camera,
+                               const PlatformState& platform,
+                               float delta_seconds)
+{
+    float step = CAMERA_PAN_SPEED * delta_seconds / camera->zoom;
+
+    if (platform_is_key_down(platform, PlatformKey::LEFT) ||
+        platform_is_key_down(platform, PlatformKey::A))
+    {
+        camera->x -= step;
+    }
+
+    if (platform_is_key_down(platform, PlatformKey::RIGHT) ||
+        platform_is_key_down(platform, PlatformKey::D))
+    {
+        camera->x += step;
+    }
+
+    if (platform_is_key_down(platform, PlatformKey::UP) ||
+        platform_is_key_down(platform, PlatformKey::W))
+    {
+        camera->y -= step;
+    }
+
+    if (platform_is_key_down(platform, PlatformKey::DOWN) ||
+        platform_is_key_down(platform, PlatformKey::S))
+    {
+        camera->y += step;
+    }
+
+    // Whole zoom steps keep pixel art even.
+    float wheel = platform.input.mouse_wheel;
+    if (wheel > 0.0f && camera->zoom < CAMERA_MAX_ZOOM)
+    {
+        camera->zoom += 1.0f;
+    }
+    else if (wheel < 0.0f && camera->zoom > CAMERA_MIN_ZOOM)
+    {
+        camera->zoom -= 1.0f;
+    }
+}
+
 static void demo_draw(RendererState* renderer,
                       const Font& font,
                       const GameState& game,
                       float step_blend,
                       const RendererTextureHandle* textures,
                       RendererShaderHandle shimmer,
+                      const RendererCamera& camera,
+                      RendererPoint mouse_world,
                       const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
+    renderer_set_camera(renderer, camera);
 
     float previous = game.previous_triangle_angle_radians;
     float angle = previous + (game.triangle_angle_radians - previous) * step_blend;
@@ -426,6 +505,15 @@ static void demo_draw(RendererState* renderer,
         font_draw_text(renderer, font, text.text, text.x, text.y, text.scale, text.color);
     }
 
+    float marker_half = MOUSE_MARKER_HALF;
+    RendererRect marker = { mouse_world.x - marker_half,
+                            mouse_world.y - marker_half,
+                            MOUSE_MARKER_SIZE,
+                            MOUSE_MARKER_SIZE };
+    renderer_draw_rect(renderer, marker, MOUSE_MARKER_COLOR);
+
+    // The stats line stays put while the camera moves.
+    renderer_set_screen_space(renderer);
     font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
 
     renderer_end_frame(renderer);

@@ -53,6 +53,9 @@ GameState (contains all systems)
 - Quad batch renderer (position + UV + color + texture slot). Up to 8 textures per batch; untextured shapes use a 1x1 white texture.
 - Texture regions (`renderer_draw_texture_region`) for atlases and sprite sheets.
 - Custom pixel shaders from HLSL text files in `resources/shaders/`; changing shader or shader parameters starts a new batch.
+- Units are pixels only, like Godot 2D: no world units or pixels-per-unit. y points down; (0, 0) is the top-left.
+- Fixed game resolution (e.g. 640x360): drawn into an offscreen texture and scaled to the window by the largest whole number that fits, with black bars. 0 means draw at the window size.
+- Camera (`renderer_set_camera`): x, y is the world pixel at the center of the view, zoom scales it (whole numbers keep pixel art even). `renderer_set_screen_space` for UI. Camera math (world/game conversion, visible rect for culling) is in `renderer/camera.hpp`; culling itself is the game's job.
 - Camera (orthographic).
 
 ### Memory Allocator

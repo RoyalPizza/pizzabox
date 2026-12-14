@@ -2,6 +2,7 @@
 #include "core/log.hpp"
 #include "memory/arena.hpp"
 #include "platform/platform.hpp"
+#include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
 #include "ui/font.hpp"
 
@@ -30,6 +31,17 @@ constexpr uint8_t CHANNEL_MAX = 255;
 // Pixel tests draw squares on a grid and read back the pixel at each square's center.
 constexpr float SQUARE_SIZE = 16.0f;
 constexpr int32_t SQUARE_CENTER = 8;
+
+// The camera tests look at a far-away spot, so world and screen positions can't be confused.
+constexpr float CAMERA_SPOT = 1000.0f;
+constexpr float CAMERA_ZOOM = 2.0f;
+
+// The fixed game resolution test: a 32x24 game in the 64x64 window scales by 2 with 8-pixel
+// bars above and below.
+constexpr int32_t FIXED_GAME_WIDTH = 32;
+constexpr int32_t FIXED_GAME_HEIGHT = 24;
+constexpr float FIXED_GAME_SCALE = 2.0f;
+constexpr float FIXED_GAME_BAR = 8.0f;
 
 // Every shader the game ships must compile.
 constexpr const char* SHIPPED_SHADERS[] = {
@@ -90,6 +102,12 @@ static void test_shader_pixels(TestRun* run, RendererState* renderer);
 static void test_shader_batching(TestRun* run, RendererState* renderer);
 static void test_shader_lifetime(TestRun* run, RendererState* renderer);
 static void test_shipped_shaders(TestRun* run, RendererState* renderer);
+static bool test_capture(RendererState* renderer, uint8_t* pixels, uint64_t capacity);
+static void test_camera_drawing(TestRun* run, RendererState* renderer);
+static void test_camera_math(TestRun* run);
+static void test_fixed_game_resolution(TestRun* run,
+                                       RendererState* renderer,
+                                       const PlatformState& platform);
 
 int main()
 {
@@ -125,6 +143,9 @@ int main()
     test_shader_batching(&run, &renderer);
     test_shader_lifetime(&run, &renderer);
     test_shipped_shaders(&run, &renderer);
+    test_camera_drawing(&run, &renderer);
+    test_camera_math(&run);
+    test_fixed_game_resolution(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
 
@@ -472,4 +493,169 @@ static void test_shipped_shaders(TestRun* run, RendererState* renderer)
         test_check(run, compiled, "a shipped shader compiles");
         renderer_destroy_shader(renderer, shader);
     }
+}
+
+// Captures the frame so far and ends the frame. Returns false if the capture failed.
+static bool test_capture(RendererState* renderer, uint8_t* pixels, uint64_t capacity)
+{
+    int32_t width = 0;
+    int32_t height = 0;
+    bool captured = renderer_capture_frame(renderer, pixels, capacity, &width, &height);
+    renderer_end_frame(renderer);
+    return captured;
+}
+
+static void test_camera_drawing(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+
+    // Zoom 1: the camera's spot is the center of the 64x64 view, game pixel 32.
+    RendererCamera camera = { CAMERA_SPOT, CAMERA_SPOT, 1.0f };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_camera(renderer, camera);
+    RendererRect spot_square = { CAMERA_SPOT, CAMERA_SPOT, SQUARE_SIZE, SQUARE_SIZE };
+    renderer_draw_rect(renderer, spot_square, RendererColor{ 1, 0, 0 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 2, 2, red),
+               "the camera's spot is drawn at the center of the view");
+    test_check(run, captured && test_square_is(pixels.data(), 1, 1, black),
+               "nothing else moves into view");
+
+    // Zoom 2: an 8x8 world rect covers 16x16 game pixels; a rect half a square up-left of the spot
+    // lands one square up-left. Screen space afterwards ignores the camera.
+    RendererCamera zoomed = { CAMERA_SPOT, CAMERA_SPOT, CAMERA_ZOOM };
+    float world_square = SQUARE_SIZE / CAMERA_ZOOM;
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_camera(renderer, zoomed);
+    float before_spot = CAMERA_SPOT - world_square;
+    RendererRect at_spot = { CAMERA_SPOT, CAMERA_SPOT, world_square, world_square };
+    RendererRect before = { before_spot, before_spot, world_square, world_square };
+    renderer_draw_rect(renderer, at_spot, RendererColor{ 1, 0, 0 });
+    renderer_draw_rect(renderer, before, RendererColor{ 0, 1, 0 });
+    renderer_set_screen_space(renderer);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 0, 1, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 2, 2, red), "zoom scales the world");
+    test_check(run, captured && test_square_is(pixels.data(), 1, 1, green),
+               "zoom keeps the camera's spot centered");
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, green),
+               "screen space ignores the camera");
+    test_check(run, captured && test_square_is(pixels.data(), 3, 3, black),
+               "zoomed rects don't spill");
+
+    // A new frame starts in screen space.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
+               "a frame starts in screen space");
+
+    // A camera change starts a new draw; setting the same camera again doesn't.
+    RendererRect rect = { 0, 0, 1, 1 };
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, rect, RendererColor{ 1, 1, 1 });
+    renderer_set_camera(renderer, camera);
+    renderer_draw_rect(renderer, rect, RendererColor{ 1, 1, 1 });
+    renderer_set_camera(renderer, camera);
+    renderer_draw_rect(renderer, rect, RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 3 && stats.draw_calls == 2,
+               "a camera change starts a new draw, the same camera doesn't");
+}
+
+static void test_camera_math(TestRun* run)
+{
+    RendererCamera camera = { CAMERA_SPOT, CAMERA_SPOT, CAMERA_ZOOM };
+    float half_view = (float)WINDOW_SIZE / CAMERA_ZOOM / 2.0f;
+
+    RendererRect view = camera_get_view(camera, WINDOW_SIZE, WINDOW_SIZE);
+    test_check(run, view.x == CAMERA_SPOT - half_view && view.y == CAMERA_SPOT - half_view &&
+                        view.width == 2.0f * half_view && view.height == 2.0f * half_view,
+               "the view is the world area the camera shows");
+
+    RendererPoint corner = camera_game_to_world(camera, WINDOW_SIZE, WINDOW_SIZE,
+                                                RendererPoint{ 0.0f, 0.0f });
+    test_check(run, corner.x == view.x && corner.y == view.y,
+               "game pixel 0,0 is the view's top-left in the world");
+
+    RendererPoint world = { CAMERA_SPOT + 3.0f, CAMERA_SPOT - 5.0f };
+    RendererPoint round_trip = camera_game_to_world(
+        camera, WINDOW_SIZE, WINDOW_SIZE, camera_world_to_game(camera, WINDOW_SIZE, WINDOW_SIZE,
+                                                               world));
+    test_check(run, round_trip.x == world.x && round_trip.y == world.y,
+               "world to game and back is the same point");
+
+    RendererRect inside = { CAMERA_SPOT, CAMERA_SPOT, 1.0f, 1.0f };
+    RendererRect edge = { view.x - 1.0f, view.y - 1.0f, 2.0f, 2.0f };
+    RendererRect outside = { view.x + view.width, CAMERA_SPOT, 1.0f, 1.0f };
+    test_check(run, camera_is_visible(camera, WINDOW_SIZE, WINDOW_SIZE, inside),
+               "a rect in the view is visible");
+    test_check(run, camera_is_visible(camera, WINDOW_SIZE, WINDOW_SIZE, edge),
+               "a rect crossing the view's edge is visible");
+    test_check(run, !camera_is_visible(camera, WINDOW_SIZE, WINDOW_SIZE, outside),
+               "a rect just past the view is not visible");
+}
+
+// Restarts the renderer with a fixed 32x24 game resolution in the 64x64 window.
+static void test_fixed_game_resolution(TestRun* run,
+                                       RendererState* renderer,
+                                       const PlatformState& platform)
+{
+    RendererPoint window_point = { 10.0f, 10.0f };
+    RendererPoint same = renderer_window_to_game(*renderer, window_point);
+    test_check(run, same.x == window_point.x && same.y == window_point.y,
+               "without a fixed resolution, window and game pixels are the same");
+
+    renderer_shutdown(renderer);
+
+    RendererDescription description = {};
+    description.native_window = platform.window_handle;
+    description.width = WINDOW_SIZE;
+    description.height = WINDOW_SIZE;
+    description.game_width = FIXED_GAME_WIDTH;
+    description.game_height = FIXED_GAME_HEIGHT;
+
+    bool started = renderer_init(renderer, description);
+    test_check(run, started, "the renderer starts with a fixed game resolution");
+    if (!started)
+    {
+        return;
+    }
+
+    int32_t game_width = 0;
+    int32_t game_height = 0;
+    renderer_get_game_size(*renderer, &game_width, &game_height);
+    test_check(run, game_width == FIXED_GAME_WIDTH && game_height == FIXED_GAME_HEIGHT,
+               "the game size is the fixed resolution");
+
+    // The game draws in game pixels; the capture is at game resolution.
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    int32_t width = 0;
+    int32_t height = 0;
+    bool captured = renderer_capture_frame(renderer, pixels.data(), pixels.size(),
+                                           &width, &height);
+    renderer_end_frame(renderer);
+
+    test_check(run, captured && width == FIXED_GAME_WIDTH && height == FIXED_GAME_HEIGHT,
+               "the capture is at game resolution");
+    const uint8_t* red_pixel = pixels.data() + (SQUARE_CENTER * FIXED_GAME_WIDTH + SQUARE_CENTER) *
+                                                   RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && red_pixel[0] == CHANNEL_MAX && red_pixel[1] == 0,
+               "drawing goes into the game image");
+
+    // 32x24 scaled by 2 is 64x48, centered with 8 pixels above and below.
+    RendererPoint bar_end = { 0.0f, FIXED_GAME_BAR };
+    RendererPoint top_left = renderer_window_to_game(*renderer, bar_end);
+    RendererPoint inside = renderer_window_to_game(*renderer, RendererPoint{ 10.0f, 30.0f });
+    test_check(run, top_left.x == 0.0f && top_left.y == 0.0f,
+               "the top-left of the scaled image is game pixel 0,0");
+    test_check(run, inside.x == 10.0f / FIXED_GAME_SCALE &&
+                        inside.y == (30.0f - FIXED_GAME_BAR) / FIXED_GAME_SCALE,
+               "window positions convert to game pixels");
 }

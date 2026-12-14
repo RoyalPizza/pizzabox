@@ -93,6 +93,16 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 9: Camera And Fixed Game Resolution
+**Status:** Done.
+
+- Pixels are the only unit (like Godot 2D), y down.
+- `RendererDescription.game_width/height`: a fixed game resolution, scaled up by whole numbers with black bars; `renderer_window_to_game` turns the mouse into game pixels.
+- `renderer_set_camera` / `renderer_set_screen_space`: a per-batch view transform in the vertex shader; a camera change splits the batch. `renderer/camera.hpp`: world/game conversion, visible rect, visibility test.
+- No pixel-snap option: with point sampling and axis-aligned quads the rasterizer already lands every sprite on whole pixels. It matters once sprites rotate or use linear filtering.
+- Demo: 640x360 game in a 1280x720 window; arrows/WASD pan, mouse wheel zooms 1-4x, a marker follows the mouse in world pixels.
+- Tests: camera placement and zoom read back pixel by pixel, screen space, batching, camera math, fixed resolution capture and window-to-game conversion (57 checks).
+
 ## Goal 8: Compare With Godot
 **Status:** Done. `python tools/compare_godot.py` (after `build.bat release`) runs the same scenes in pizzabox and in Godot 4.7.2 (exported release build, `tools/godot-comparison`) and prints them side by side. Same window, textures, sprite counts and scatter formula, vsync off. Godot runs each scene three ways: `draw` (one `_draw()` call, like pizzabox), `nodes` (a `Sprite2D` each) and `multimesh` (Godot's fastest path).
 

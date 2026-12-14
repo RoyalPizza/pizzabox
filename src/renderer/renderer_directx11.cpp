@@ -1,12 +1,14 @@
 #include "renderer/renderer.hpp"
 
 #include "core/log.hpp"
+#include "renderer/camera.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,6 +66,10 @@ constexpr uint32_t ALPHA_SHIFT = 24;
 
 // Device coordinates run from -1 to 1 across the screen.
 constexpr float DEVICE_SPAN = 2.0f;
+constexpr float HALF = 0.5f;
+
+// The bars around a fixed game resolution that doesn't fill the window.
+constexpr float LETTERBOX_COLOR[] = { 0.0f, 0.0f, 0.0f, 1.0f };
 constexpr int ADAPTER_NAME_LENGTH = 128;
 
 // GPU timestamps are read back a few frames later, so each frame in flight has its own queries.
@@ -79,8 +85,10 @@ static_assert(sizeof(RendererShaderParameters) == 64, "shader parameters must ma
 
 // Put in front of every shader. Pixel shaders only add ps_main.
 constexpr const char* SHADER_HEADER =
-    "cbuffer FrameConstants : register(b0)\n"
+    "cbuffer View : register(b0)\n"
     "{\n"
+    "    float2 view_scale;\n"
+    "    float2 view_offset;\n"
     "    float2 pixels_to_device;\n"
     "    float2 screen_size;\n"
     "};\n"
@@ -112,8 +120,9 @@ constexpr const char* SHADER_HEADER =
     "PsIn vs_main(VsIn input)\n"
     "{\n"
     "    PsIn output;\n"
-    "    output.position = float4(input.position.x * pixels_to_device.x - 1.0f,\n"
-    "                             1.0f - input.position.y * pixels_to_device.y,\n"
+    "    float2 pixel = input.position * view_scale + view_offset;\n"
+    "    output.position = float4(pixel.x * pixels_to_device.x - 1.0f,\n"
+    "                             1.0f - pixel.y * pixels_to_device.y,\n"
     "                             0.0f,\n"
     "                             1.0f);\n"
     "    output.uv = input.uv;\n"
@@ -155,12 +164,18 @@ struct Directx11Vertex
     uint32_t texture_slot;
 };
 
-struct Directx11FrameConstants
+// How positions map to the render target, set per batch: pixel = position * scale + offset, then
+// pixels to device coordinates. Screen space is scale 1, offset 0; a camera sets both.
+struct Directx11View
 {
+    float scale_x;
+    float scale_y;
+    float offset_x;
+    float offset_y;
     float pixels_to_device_x;
     float pixels_to_device_y;
-    float screen_width;
-    float screen_height;
+    float target_width;
+    float target_height;
 };
 
 // A shader slot; the generation works like a texture's.
@@ -208,7 +223,7 @@ struct Directx11State
     ID3D11RasterizerState* rasterizer_state;
     ID3D11Buffer* vertex_buffer;
     ID3D11Buffer* index_buffer;
-    ID3D11Buffer* constant_buffer;
+    ID3D11Buffer* view_buffer;
     ID3D11Buffer* parameter_buffer;
 
     // Slots up to shader_count have been used; a slot with no shader is free.
@@ -220,9 +235,19 @@ struct Directx11State
     uint32_t texture_count;
     RendererTextureHandle white_texture;
 
+    // The window (back buffer) size.
     int32_t width;
     int32_t height;
     bool vsync;
+
+    // The game resolution. With a fixed one, frames are drawn into game_texture and scaled up into
+    // the back buffer at the end; otherwise it follows the window and frames go straight to the
+    // back buffer.
+    int32_t game_width;
+    int32_t game_height;
+    bool has_game_target;
+    RendererTextureHandle game_texture;
+    ID3D11RenderTargetView* game_target;
     bool tearing_supported;
     bool device_lost;
 
@@ -244,6 +269,9 @@ struct Directx11State
     RendererShaderParameters batch_parameters;
     RendererShaderParameters uploaded_parameters;
     bool parameters_uploaded;
+    Directx11View batch_view;
+    Directx11View uploaded_view;
+    bool view_uploaded;
     uint32_t vertex_ring_quad_offset;
 
     RendererFrameStats frame_stats;
@@ -298,11 +326,28 @@ static Directx11Shader* directx11_find_shader(Directx11State* directx11,
                                               RendererShaderHandle shader);
 static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
-static void directx11_update_frame_constants(Directx11State* directx11);
+static bool directx11_create_game_target(Directx11State* directx11);
+static Directx11View directx11_screen_view(int32_t target_width, int32_t target_height);
+static void directx11_set_view(Directx11State* directx11, const Directx11View& view);
+static bool directx11_upload_constants(Directx11State* directx11,
+                                       ID3D11Buffer* buffer,
+                                       const void* data,
+                                       void* uploaded,
+                                       bool* is_uploaded,
+                                       uint32_t size,
+                                       const char* action);
+static void directx11_get_game_placement(const Directx11State* directx11,
+                                         float* x,
+                                         float* y,
+                                         float* scale);
+static void directx11_draw_game_to_window(Directx11State* directx11);
 static void directx11_log_debug_messages(Directx11State* directx11);
 static bool directx11_create_gpu_timers(Directx11State* directx11);
 static void directx11_read_gpu_timers(Directx11State* directx11);
-static void directx11_bind_pipeline(Directx11State* directx11);
+static void directx11_bind_pipeline(Directx11State* directx11,
+                                    ID3D11RenderTargetView* target,
+                                    int32_t target_width,
+                                    int32_t target_height);
 static Directx11Texture* directx11_find_texture(Directx11State* directx11,
                                                 RendererTextureHandle texture);
 static uint32_t directx11_texture_slot(Directx11State* directx11, uint32_t texture_value);
@@ -324,6 +369,14 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     directx11->width = description.width;
     directx11->height = description.height;
     directx11->vsync = description.vsync;
+    directx11->has_game_target = description.game_width > 0 && description.game_height > 0;
+    directx11->game_width = description.width;
+    directx11->game_height = description.height;
+    if (directx11->has_game_target)
+    {
+        directx11->game_width = description.game_width;
+        directx11->game_height = description.game_height;
+    }
     directx11->vertex_ring_quad_offset = VERTEX_RING_QUADS;
     directx11->presented_since_wait = true;
 
@@ -348,15 +401,17 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     white.height = 1;
     white.rgba_pixels = &WHITE_PIXEL;
     directx11->white_texture = renderer_create_texture(renderer, white);
-    if (directx11->white_texture.value == 0)
+    if (directx11->white_texture.value == 0 ||
+        (directx11->has_game_target && !directx11_create_game_target(directx11)))
     {
         directx11_release_all(directx11);
         renderer->backend = nullptr;
         return false;
     }
 
-    directx11_update_frame_constants(directx11);
-    log_info("DirectX 11 renderer initialized (tearing %s)",
+    log_info("DirectX 11 renderer initialized: game %dx%d%s, tearing %s",
+             directx11->game_width, directx11->game_height,
+             directx11->has_game_target ? " (fixed)" : " (window size)",
              directx11->tearing_supported ? "supported" : "not supported");
     return true;
 }
@@ -396,7 +451,12 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height)
 
     directx11->width = width;
     directx11->height = height;
-    directx11_update_frame_constants(directx11);
+    if (!directx11->has_game_target)
+    {
+        directx11->game_width = width;
+        directx11->game_height = height;
+    }
+
     return true;
 }
 
@@ -452,10 +512,60 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 
     directx11->batch_shader = {};
     directx11->batch_parameters = {};
+    directx11->batch_view = directx11_screen_view(directx11->game_width, directx11->game_height);
     directx11->batch_map_failed = false;
 
-    directx11_bind_pipeline(directx11);
-    directx11->context->ClearRenderTargetView(directx11->render_target, clear_rgba);
+    ID3D11RenderTargetView* target = directx11->has_game_target ? directx11->game_target
+                                                                : directx11->render_target;
+    directx11_bind_pipeline(directx11, target, directx11->game_width, directx11->game_height);
+    directx11->context->ClearRenderTargetView(target, clear_rgba);
+}
+
+void renderer_set_camera(RendererState* renderer, const RendererCamera& camera)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    // The camera is a scale and offset applied in the vertex shader.
+    RendererPoint origin = camera_world_to_game(camera, directx11->game_width,
+                                                directx11->game_height, RendererPoint{ 0, 0 });
+    RendererPoint one = camera_world_to_game(camera, directx11->game_width,
+                                             directx11->game_height, RendererPoint{ 1, 1 });
+
+    Directx11View view = directx11_screen_view(directx11->game_width, directx11->game_height);
+    view.scale_x = one.x - origin.x;
+    view.scale_y = one.y - origin.y;
+    view.offset_x = origin.x;
+    view.offset_y = origin.y;
+    directx11_set_view(directx11, view);
+}
+
+void renderer_set_screen_space(RendererState* renderer)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    directx11_set_view(directx11,
+                       directx11_screen_view(directx11->game_width, directx11->game_height));
+}
+
+void renderer_get_game_size(const RendererState& renderer, int32_t* width, int32_t* height)
+{
+    const Directx11State* directx11 = (const Directx11State*)renderer.backend;
+    *width = directx11->game_width;
+    *height = directx11->game_height;
+}
+
+RendererPoint renderer_window_to_game(const RendererState& renderer, RendererPoint window_point)
+{
+    const Directx11State* directx11 = (const Directx11State*)renderer.backend;
+
+    float x = 0.0f;
+    float y = 0.0f;
+    float scale = 1.0f;
+    directx11_get_game_placement(directx11, &x, &y, &scale);
+
+    RendererPoint game_point = {};
+    game_point.x = (window_point.x - x) / scale;
+    game_point.y = (window_point.y - y) / scale;
+    return game_point;
 }
 
 void renderer_draw_rect(RendererState* renderer, RendererRect rect, RendererColor color)
@@ -747,21 +857,31 @@ bool renderer_capture_frame(RendererState* renderer,
     Directx11State* directx11 = (Directx11State*)renderer->backend;
     directx11_flush(directx11);
 
-    *width = directx11->width;
-    *height = directx11->height;
-    uint64_t row_bytes = (uint64_t)directx11->width * RGBA_BYTES_PER_PIXEL;
-    if (capacity < row_bytes * (uint64_t)directx11->height)
+    *width = directx11->game_width;
+    *height = directx11->game_height;
+    uint64_t row_bytes = (uint64_t)directx11->game_width * RGBA_BYTES_PER_PIXEL;
+    if (capacity < row_bytes * (uint64_t)directx11->game_height)
     {
         log_error("Frame capture needs %llu bytes, got %llu",
-                  row_bytes * (uint64_t)directx11->height, capacity);
+                  row_bytes * (uint64_t)directx11->game_height, capacity);
         return false;
     }
 
+    // The frame is in the game texture with a fixed game resolution, otherwise the back buffer.
     ID3D11Texture2D* back_buffer = nullptr;
-    HRESULT result = directx11->swap_chain->GetBuffer(0,
-                                                      __uuidof(ID3D11Texture2D),
-                                                      (void**)&back_buffer);
-    if (!directx11_check_result(directx11, result, "Getting the back buffer to capture"))
+    HRESULT result = S_OK;
+    if (directx11->has_game_target)
+    {
+        back_buffer = directx11_find_texture(directx11, directx11->game_texture)->texture;
+        back_buffer->AddRef();
+    }
+    else
+    {
+        result = directx11->swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                                  (void**)&back_buffer);
+    }
+
+    if (!directx11_check_result(directx11, result, "Getting the frame to capture"))
     {
         return false;
     }
@@ -793,7 +913,7 @@ bool renderer_capture_frame(RendererState* renderer,
         return false;
     }
 
-    for (int32_t row = 0; row < directx11->height; ++row)
+    for (int32_t row = 0; row < directx11->game_height; ++row)
     {
         const uint8_t* source = (const uint8_t*)mapped.pData + (uint64_t)row * mapped.RowPitch;
         memcpy(rgba_pixels + (uint64_t)row * row_bytes, source, (size_t)row_bytes);
@@ -809,6 +929,14 @@ void renderer_end_frame(RendererState* renderer)
     Directx11State* directx11 = (Directx11State*)renderer->backend;
 
     directx11_flush(directx11);
+
+    // The scaling copy isn't part of the game's frame, so it doesn't count in the stats.
+    RendererFrameStats game_stats = directx11->frame_stats;
+    if (directx11->has_game_target)
+    {
+        directx11_draw_game_to_window(directx11);
+    }
+    directx11->frame_stats = game_stats;
 
     // A timer still waiting for an old result is skipped this frame rather than reused.
     Directx11GpuTimer* timer = &directx11->gpu_timers[directx11->gpu_timer_frame];
@@ -1318,15 +1446,16 @@ static bool directx11_create_buffers(Directx11State* directx11)
         return false;
     }
 
-    D3D11_BUFFER_DESC constant_description = {};
-    constant_description.ByteWidth = sizeof(Directx11FrameConstants);
-    constant_description.Usage = D3D11_USAGE_DEFAULT;
-    constant_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC view_description = {};
+    view_description.ByteWidth = sizeof(Directx11View);
+    view_description.Usage = D3D11_USAGE_DYNAMIC;
+    view_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    view_description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
-    result = directx11->device->CreateBuffer(&constant_description,
+    result = directx11->device->CreateBuffer(&view_description,
                                              nullptr,
-                                             &directx11->constant_buffer);
-    if (!directx11_check_result(directx11, result, "Creating the constant buffer"))
+                                             &directx11->view_buffer);
+    if (!directx11_check_result(directx11, result, "Creating the view buffer"))
     {
         return false;
     }
@@ -1343,15 +1472,155 @@ static bool directx11_create_buffers(Directx11State* directx11)
     return directx11_check_result(directx11, result, "Creating the shader parameter buffer");
 }
 
-static void directx11_update_frame_constants(Directx11State* directx11)
+// Creates the fixed-resolution texture the game draws into. It is a normal texture in the table,
+// so the end-of-frame copy draws it like any sprite.
+static bool directx11_create_game_target(Directx11State* directx11)
 {
-    Directx11FrameConstants constants = {};
-    constants.pixels_to_device_x = DEVICE_SPAN / (float)directx11->width;
-    constants.pixels_to_device_y = DEVICE_SPAN / (float)directx11->height;
-    constants.screen_width = (float)directx11->width;
-    constants.screen_height = (float)directx11->height;
-    directx11->context->UpdateSubresource(directx11->constant_buffer, 0, nullptr,
-                                          &constants, 0, 0);
+    D3D11_TEXTURE2D_DESC description = {};
+    description.Width = (UINT)directx11->game_width;
+    description.Height = (UINT)directx11->game_height;
+    description.MipLevels = 1;
+    description.ArraySize = 1;
+    description.Format = BACK_BUFFER_FORMAT;
+    description.SampleDesc.Count = 1;
+    description.Usage = D3D11_USAGE_DEFAULT;
+    description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    uint32_t slot = directx11->texture_count;
+    if (slot >= DIRECTX11_MAX_TEXTURES)
+    {
+        log_error("No texture slot left for the game target");
+        return false;
+    }
+
+    Directx11Texture* texture = directx11->textures + slot;
+    HRESULT result = directx11->device->CreateTexture2D(&description, nullptr, &texture->texture);
+    if (SUCCEEDED(result))
+    {
+        result = directx11->device->CreateShaderResourceView(texture->texture, nullptr,
+                                                             &texture->view);
+    }
+
+    if (SUCCEEDED(result))
+    {
+        result = directx11->device->CreateRenderTargetView(texture->texture, nullptr,
+                                                           &directx11->game_target);
+    }
+
+    if (!directx11_check_result(directx11, result, "Creating the game target"))
+    {
+        directx11_release((IUnknown**)&texture->view);
+        directx11_release((IUnknown**)&texture->texture);
+        return false;
+    }
+
+    texture->width = directx11->game_width;
+    texture->height = directx11->game_height;
+    directx11->texture_count += 1;
+    directx11->game_texture.value = (texture->generation << HANDLE_GENERATION_SHIFT) | (slot + 1);
+    return true;
+}
+
+// The view for drawing in target pixels with no camera.
+static Directx11View directx11_screen_view(int32_t target_width, int32_t target_height)
+{
+    Directx11View view = {};
+    view.scale_x = 1.0f;
+    view.scale_y = 1.0f;
+    view.pixels_to_device_x = DEVICE_SPAN / (float)target_width;
+    view.pixels_to_device_y = DEVICE_SPAN / (float)target_height;
+    view.target_width = (float)target_width;
+    view.target_height = (float)target_height;
+    return view;
+}
+
+// Switches the view for quads recorded from now on, flushing if it changes.
+static void directx11_set_view(Directx11State* directx11, const Directx11View& view)
+{
+    if (memcmp(&view, &directx11->batch_view, sizeof(view)) == 0)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_view = view;
+}
+
+// Copies data into a dynamic constant buffer unless it already holds it. uploaded keeps what the
+// buffer holds. Returns false (and logs) if the buffer couldn't be written.
+static bool directx11_upload_constants(Directx11State* directx11,
+                                       ID3D11Buffer* buffer,
+                                       const void* data,
+                                       void* uploaded,
+                                       bool* is_uploaded,
+                                       uint32_t size,
+                                       const char* action)
+{
+    if (*is_uploaded && memcmp(data, uploaded, size) == 0)
+    {
+        return true;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    HRESULT result = directx11->context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (!directx11_check_result(directx11, result, action))
+    {
+        return false;
+    }
+
+    memcpy(mapped.pData, data, size);
+    directx11->context->Unmap(buffer, 0);
+    memcpy(uploaded, data, size);
+    *is_uploaded = true;
+    return true;
+}
+
+// Where the game image goes in the window: scaled by the largest whole number that fits, centered.
+// A window smaller than the game shrinks it to fit instead.
+static void directx11_get_game_placement(const Directx11State* directx11,
+                                         float* x,
+                                         float* y,
+                                         float* scale)
+{
+    if (!directx11->has_game_target)
+    {
+        *x = 0.0f;
+        *y = 0.0f;
+        *scale = 1.0f;
+        return;
+    }
+
+    float fit_x = (float)directx11->width / (float)directx11->game_width;
+    float fit_y = (float)directx11->height / (float)directx11->game_height;
+    float fit = fit_x < fit_y ? fit_x : fit_y;
+    float whole = floorf(fit);
+    *scale = whole >= 1.0f ? whole : fit;
+
+    *x = floorf(((float)directx11->width - (float)directx11->game_width * *scale) * HALF);
+    *y = floorf(((float)directx11->height - (float)directx11->game_height * *scale) * HALF);
+}
+
+// Draws the game texture into the back buffer at its placement, with black around it.
+static void directx11_draw_game_to_window(Directx11State* directx11)
+{
+    directx11_bind_pipeline(directx11, directx11->render_target, directx11->width,
+                            directx11->height);
+    directx11->context->ClearRenderTargetView(directx11->render_target, LETTERBOX_COLOR);
+
+    float x = 0.0f;
+    float y = 0.0f;
+    float scale = 1.0f;
+    directx11_get_game_placement(directx11, &x, &y, &scale);
+
+    directx11->batch_shader = {};
+    directx11->batch_parameters = {};
+    directx11->batch_view = directx11_screen_view(directx11->width, directx11->height);
+
+    RendererState renderer = { directx11 };
+    RendererRect target = { x, y, (float)directx11->game_width * scale,
+                            (float)directx11->game_height * scale };
+    renderer_draw_texture(&renderer, directx11->game_texture, target);
+    directx11_flush(directx11);
 }
 
 // Logs and clears the D3D debug layer's messages: errors and corruption as errors, warnings as
@@ -1483,15 +1752,18 @@ static void directx11_read_gpu_timers(Directx11State* directx11)
 
 // The context is only used by this renderer, so the whole pipeline is bound once per frame and
 // only textures and vertices change between draws.
-static void directx11_bind_pipeline(Directx11State* directx11)
+static void directx11_bind_pipeline(Directx11State* directx11,
+                                    ID3D11RenderTargetView* target,
+                                    int32_t target_width,
+                                    int32_t target_height)
 {
     ID3D11DeviceContext* context = directx11->context;
     UINT stride = sizeof(Directx11Vertex);
     UINT offset = 0;
 
     D3D11_VIEWPORT viewport = {};
-    viewport.Width = (float)directx11->width;
-    viewport.Height = (float)directx11->height;
+    viewport.Width = (float)target_width;
+    viewport.Height = (float)target_height;
     viewport.MaxDepth = 1.0f;
 
     context->IASetInputLayout(directx11->input_layout);
@@ -1499,14 +1771,17 @@ static void directx11_bind_pipeline(Directx11State* directx11)
     context->IASetVertexBuffers(0, 1, &directx11->vertex_buffer, &stride, &offset);
     context->IASetIndexBuffer(directx11->index_buffer, DXGI_FORMAT_R16_UINT, 0);
     context->VSSetShader(directx11->vertex_shader, nullptr, 0);
-    context->VSSetConstantBuffers(0, 1, &directx11->constant_buffer);
-    context->PSSetConstantBuffers(0, 1, &directx11->constant_buffer);
+    context->VSSetConstantBuffers(0, 1, &directx11->view_buffer);
+    context->PSSetConstantBuffers(0, 1, &directx11->view_buffer);
     context->PSSetConstantBuffers(1, 1, &directx11->parameter_buffer);
     context->PSSetSamplers(0, 1, &directx11->sampler);
     context->RSSetState(directx11->rasterizer_state);
     context->RSSetViewports(1, &viewport);
     context->OMSetBlendState(directx11->blend_state, nullptr, ALL_SAMPLES);
-    context->OMSetRenderTargets(1, &directx11->render_target, nullptr);
+    // The game texture is drawn from and drawn into in turn; unbind it as an input first.
+    ID3D11ShaderResourceView* no_views[BATCH_TEXTURE_SLOTS] = {};
+    context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, no_views);
+    context->OMSetRenderTargets(1, &target, nullptr);
 }
 
 // Returns the live texture a handle refers to, or nullptr for 0, a destroyed texture or garbage.
@@ -1645,24 +1920,20 @@ static void directx11_flush(Directx11State* directx11)
         shader = directx11->shaders + DEFAULT_SHADER_SLOT;
     }
 
-    bool parameters_changed = memcmp(&directx11->batch_parameters,
-                                     &directx11->uploaded_parameters,
-                                     sizeof(RendererShaderParameters)) != 0;
-    if (!directx11->parameters_uploaded || parameters_changed)
+    // Drawing with another batch's view or parameters would be wrong; drop the batch instead.
+    bool uploaded = directx11_upload_constants(directx11, directx11->view_buffer,
+                                               &directx11->batch_view, &directx11->uploaded_view,
+                                               &directx11->view_uploaded, sizeof(Directx11View),
+                                               "Mapping the view constants") &&
+                    directx11_upload_constants(directx11, directx11->parameter_buffer,
+                                               &directx11->batch_parameters,
+                                               &directx11->uploaded_parameters,
+                                               &directx11->parameters_uploaded,
+                                               sizeof(RendererShaderParameters),
+                                               "Mapping the shader parameters");
+    if (!uploaded)
     {
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        HRESULT result = directx11->context->Map(directx11->parameter_buffer, 0,
-                                                 D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        // Drawing with another batch's parameters would be wrong; drop the batch instead.
-        if (!directx11_check_result(directx11, result, "Mapping the shader parameters"))
-        {
-            return;
-        }
-
-        memcpy(mapped.pData, &directx11->batch_parameters, sizeof(RendererShaderParameters));
-        directx11->context->Unmap(directx11->parameter_buffer, 0);
-        directx11->uploaded_parameters = directx11->batch_parameters;
-        directx11->parameters_uploaded = true;
+        return;
     }
 
     uint32_t first_vertex = directx11->vertex_ring_quad_offset * VERTICES_PER_QUAD;
@@ -1750,7 +2021,8 @@ static void directx11_release_all(Directx11State* directx11)
     }
 
     directx11_release((IUnknown**)&directx11->parameter_buffer);
-    directx11_release((IUnknown**)&directx11->constant_buffer);
+    directx11_release((IUnknown**)&directx11->game_target);
+    directx11_release((IUnknown**)&directx11->view_buffer);
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);
     directx11_release((IUnknown**)&directx11->rasterizer_state);

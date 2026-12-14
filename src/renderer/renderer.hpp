@@ -6,15 +6,26 @@
 // The build script picks which file to compile.
 //
 // Drawing is batched: draw calls only record quads, and the renderer sends them to the GPU in as
-// few draws as possible. Quads are drawn in the order they were recorded. Coordinates are in
-// pixels, with (0, 0) at the top-left of the window.
+// few draws as possible. Quads are drawn in the order they were recorded.
+//
+// Everything is in pixels, y pointing down. The game draws at its game resolution (a fixed size
+// such as 320x180, or the window size); the renderer scales that up to the window by the largest
+// whole number that fits and fills the rest with black bars. Each frame starts in screen space,
+// where (0, 0) is the top-left game pixel. renderer_set_camera switches to world pixels seen
+// through a camera; renderer_set_screen_space switches back, e.g. for UI.
 
 struct RendererDescription
 {
     void* native_window;
+
+    // The window's client size.
     int32_t width;
     int32_t height;
     bool vsync;
+
+    // The fixed resolution the game draws at. 0 draws at the window size instead.
+    int32_t game_width;
+    int32_t game_height;
 };
 
 struct RendererState
@@ -73,6 +84,15 @@ struct RendererPoint
     float y;
 };
 
+// x and y are the world pixel shown at the center of the view. zoom 2 shows each world pixel as
+// 2x2 game pixels; whole numbers keep pixel art even.
+struct RendererCamera
+{
+    float x;
+    float y;
+    float zoom = 1.0f;
+};
+
 // Counts for the last finished frame, for profiling.
 struct RendererFrameStats
 {
@@ -105,6 +125,19 @@ void renderer_wait_for_frame(RendererState* renderer);
 
 // Starts a frame and clears the screen to clear_color.
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
+
+// Draws after this are in world pixels seen through camera. Every frame starts in screen space.
+void renderer_set_camera(RendererState* renderer, const RendererCamera& camera);
+
+// Draws after this are in game pixels, (0, 0) at the top-left, unaffected by any camera.
+void renderer_set_screen_space(RendererState* renderer);
+
+// Returns the game resolution: the fixed size given at init, or the window size.
+void renderer_get_game_size(const RendererState& renderer, int32_t* width, int32_t* height);
+
+// Converts a window position (e.g. the mouse) to game pixels, undoing the scaling and the black
+// bars. Points in the bars land outside 0..game size.
+RendererPoint renderer_window_to_game(const RendererState& renderer, RendererPoint window_point);
 
 // Draws a filled rectangle.
 void renderer_draw_rect(RendererState* renderer, RendererRect rect, RendererColor color);
@@ -156,9 +189,10 @@ void renderer_draw_texture_region(RendererState* renderer,
                                   RendererRect source,
                                   RendererColor color);
 
-// Draws everything recorded so far this frame and copies the frame into rgba_pixels (4 bytes a
-// pixel, rows top to bottom), for screenshots and tests. Call between begin_frame and end_frame.
-// Sets width and height. Returns false if capacity is too small or the copy fails.
+// Draws everything recorded so far this frame and copies the frame, at game resolution, into
+// rgba_pixels (4 bytes a pixel, rows top to bottom), for screenshots and tests. Call between
+// begin_frame and end_frame. Sets width and height. Returns false if capacity is too small or the
+// copy fails.
 bool renderer_capture_frame(RendererState* renderer,
                             uint8_t* rgba_pixels,
                             uint64_t capacity,
