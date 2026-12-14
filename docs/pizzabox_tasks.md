@@ -214,6 +214,15 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 - Executable size: pizzabox 0.2 MB, Godot export 109 MB.
 - Averages include this laptop's occasional ~0.5 s GPU stalls, which hit both engines; look at p99 as well when rerunning.
 
+## Open Decisions (for the user)
+
+- **Which design doc wins**: the Claude Doc outline or `docs/pizzabox_design_architecture.md` (see `CLAUDE.md`). Blocks gamepad input and action mapping, entities, physics, tilemap format and logging.
+- **BC7 encoder**: the renderer loads BC1/BC3/BC7, but nothing compresses art yet. Pick a build-time encoder library (e.g. bc7enc_rdo, or Microsoft's DirectXTex) or skip compression.
+- **Vulkan backend**: on hold until there is a Linux machine. The shader tool would also emit SPIR-V.
+- **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file.
+- **Keep or revert** meshes, updatable textures, gamma correction and compressed textures: they were built though only shader textures, anti-aliasing and debug shapes were asked for. All opt-in or separate calls.
+- **Claude Doc decision log** still says "OpenGL on Linux"; update it to "Vulkan on Linux, on hold" if that doc is kept.
+
 ## Future Goals
 - Tilemap + collision
 - Overworld movement + encounters

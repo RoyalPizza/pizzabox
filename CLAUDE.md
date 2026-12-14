@@ -28,3 +28,15 @@ Follow the standards in the dev-standards repo: https://github.com/RoyalPizza/de
 - **Memory.** Game engine memory is a special case. Engine and game data live in arenas
   (`src/memory/arena.hpp`), not in `std::vector` / `std::string` / `new`. Fixed-size arrays and
   buffers inside arena memory are fine. This overrides the C++ standard's Memory section.
+
+## Working on this repo
+
+- Build: `build.bat` (Debug) or `build.bat release`, from a VS developer prompt or after
+  `vcvars64.bat`. It also compiles every shader and packs `data.pak`. Warnings are errors, in C++
+  and in shaders.
+- Test: `bin\engine_tests.exe` from the repo root (must report 0 failed). Measure renderer
+  changes with `bin\benchmark.exe [msaa <n>] [gamma]` before and after.
+- Renderer: read `docs/renderer.md` first. Decided: Direct3D 11 on Windows, no OpenGL ever,
+  Vulkan for Linux later (on hold until there is a Linux machine); pixels are the only unit;
+  shaders compile at build time only (no hot reload); HD features are opt-in and off by default.
+- Progress and measurements: `docs/pizzabox_tasks.md`. Open decisions are listed at its end.
