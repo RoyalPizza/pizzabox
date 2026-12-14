@@ -29,6 +29,21 @@ struct RendererTextureHandle
     uint32_t value;
 };
 
+// A pixel shader created by the renderer. A value of 0 is the built-in default shader.
+struct RendererShaderHandle
+{
+    uint32_t value;
+};
+
+// Values a shader reads as `float4 parameters[4]`. What they mean is up to the shader, e.g. the
+// time in parameters[0].x for an animated effect.
+constexpr uint32_t RENDERER_SHADER_PARAMETER_COUNT = 16;
+
+struct RendererShaderParameters
+{
+    float values[RENDERER_SHADER_PARAMETER_COUNT];
+};
+
 struct RendererTextureDescription
 {
     int32_t width;
@@ -103,6 +118,28 @@ void renderer_draw_triangle(RendererState* renderer,
 RendererTextureHandle renderer_create_texture(RendererState* renderer,
                                               const RendererTextureDescription& description);
 
+// Compiles a pixel shader from HLSL source that defines
+//     float4 ps_main(PsIn input) : SV_TARGET
+// The engine puts its shader header in front: PsIn (position, uv, color, texture_slot),
+// sample_slot(slot, uv), parameters[4], screen_size. The default shader is
+//     return sample_slot(input.texture_slot, input.uv) * input.color;
+// name labels compiler errors. Returns handle 0 and logs the errors on failure.
+RendererShaderHandle renderer_create_shader(RendererState* renderer,
+                                            const char* name,
+                                            const char* source,
+                                            uint64_t source_length);
+
+// Releases a shader. Draws set to use it go back to the default. Ignores invalid handles.
+void renderer_destroy_shader(RendererState* renderer, RendererShaderHandle shader);
+
+// Draws after this use shader; handle 0 or an invalid handle is the default. Every frame starts
+// with the default.
+void renderer_set_shader(RendererState* renderer, RendererShaderHandle shader);
+
+// Sets the parameters for draws after this. Every frame starts with all zeros.
+void renderer_set_shader_parameters(RendererState* renderer,
+                                    const RendererShaderParameters& parameters);
+
 // Releases a texture. Ignores invalid handles.
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture);
 
@@ -119,11 +156,24 @@ void renderer_draw_texture_region(RendererState* renderer,
                                   RendererRect source,
                                   RendererColor color);
 
+// Draws everything recorded so far this frame and copies the frame into rgba_pixels (4 bytes a
+// pixel, rows top to bottom), for screenshots and tests. Call between begin_frame and end_frame.
+// Sets width and height. Returns false if capacity is too small or the copy fails.
+bool renderer_capture_frame(RendererState* renderer,
+                            uint8_t* rgba_pixels,
+                            uint64_t capacity,
+                            int32_t* width,
+                            int32_t* height);
+
 // Draws everything recorded this frame and presents it.
 void renderer_end_frame(RendererState* renderer);
 
 // Returns the counts for the last finished frame.
 RendererFrameStats renderer_get_frame_stats(const RendererState& renderer);
+
+// Returns true once the GPU device is gone (driver crash or update, GPU removed). Nothing is
+// drawn after that; the game should save what it can and quit.
+bool renderer_is_device_lost(const RendererState& renderer);
 
 // Returns how long the GPU took to draw the most recent frame it has finished measuring.
 RendererGpuTime renderer_get_gpu_time(const RendererState& renderer);

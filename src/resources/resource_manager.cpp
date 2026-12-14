@@ -117,6 +117,25 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
     return handle;
 }
 
+RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, const char* path)
+{
+    ResourceEntry loose_entry = {};
+    ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::SHADER);
+
+    if (!entry)
+    {
+        if (!resource_load_loose_file(manager, path, ResourceType::SHADER, &loose_entry))
+        {
+            return {};
+        }
+
+        entry = &loose_entry;
+    }
+
+    return renderer_create_shader(manager->renderer, path, (const char*)entry->data,
+                                  entry->data_size);
+}
+
 bool resource_manager_load_audio(ResourceManager* manager,
                                  const char* path,
                                  const uint8_t** data,
@@ -385,7 +404,8 @@ static bool resource_decode_ppm_to_rgba(Arena* arena,
 
     uint64_t pixel_count = (uint64_t)(*width) * (uint64_t)(*height);
     uint64_t pixel_bytes = pixel_count * RGBA_BYTES_PER_PIXEL;
-    uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, RGBA_PIXEL_ALIGNMENT, "texture_rgba");
+    uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, RGBA_PIXEL_ALIGNMENT,
+                                            "texture_rgba");
     if (!pixels)
     {
         return false;

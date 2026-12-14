@@ -46,6 +46,10 @@ void resource_manager_init(ResourceManager* manager,
 // Returns a handle with value 0 and logs an error on failure.
 RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, const char* path);
 
+// Finds a shader's HLSL source in the pack or loads it from disk and compiles it.
+// Returns handle 0 and logs an error on failure.
+RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, const char* path);
+
 // Finds a WAV file's bytes in the pack or loads them from disk.
 // Returns false and logs an error on failure.
 bool resource_manager_load_audio(ResourceManager* manager,

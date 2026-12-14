@@ -9,6 +9,10 @@
 
 constexpr int WIN32_MAX_TITLE_LENGTH = 256;
 constexpr uint32_t WIN32_VIRTUAL_KEY_COUNT = 256;
+
+// The low 4 bits of a WM_SYSCOMMAND wparam are used by Windows itself.
+constexpr WPARAM SYSCOMMAND_MASK = 0xfff0;
+constexpr USHORT KEY_HELD_BIT = 0x8000;
 constexpr const wchar_t* WIN32_WINDOW_CLASS_NAME = L"pizzabox_window_class";
 
 struct Win32KeyMapping
@@ -258,6 +262,15 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             win32_set_key(wparam, false);
             break;
 
+        // Releasing Alt or F10 would open the window menu, a modal loop that stops the game.
+        // Only that keyboard-opened menu is blocked; Alt+F4 and the mouse still work.
+        case WM_SYSCOMMAND:
+            if ((wparam & SYSCOMMAND_MASK) == SC_KEYMENU && lparam == 0)
+            {
+                return 0;
+            }
+            break;
+
         // Keys released while another window has focus never send a key up.
         case WM_KILLFOCUS:
             if (window_platform)
@@ -318,10 +331,20 @@ static void win32_set_key(WPARAM virtual_key, bool down)
     }
 
     uint8_t mapped = virtual_key_to_platform_key[virtual_key];
-    if (mapped != 0)
+    if (mapped == 0)
     {
-        window_platform->input.key_down[mapped - 1] = down;
+        return;
     }
+
+    // Shift, Ctrl and Alt have a left and a right key behind one virtual key. Asking Windows
+    // for the combined state keeps the key down while either side is held.
+    bool modifier = virtual_key == VK_SHIFT || virtual_key == VK_CONTROL || virtual_key == VK_MENU;
+    if (modifier)
+    {
+        down = ((USHORT)GetKeyState((int)virtual_key) & KEY_HELD_BIT) != 0;
+    }
+
+    window_platform->input.key_down[mapped - 1] = down;
 }
 
 // Holding a button captures the mouse, so a drag that leaves the window still gets its release.

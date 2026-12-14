@@ -4,6 +4,7 @@
 #include "ui/font.hpp"
 
 #include <stdint.h>
+#include <string.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@ constexpr int32_t TEXTURE_SIZE = 16;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr uint8_t CHANNEL_MAX = 255;
 constexpr uint8_t CHANNEL_DARK = 96;
+constexpr int32_t CHECKER_CELL = 4;
 constexpr float SPRITE_SIZE = 16.0f;
 constexpr float TEXT_SCALE = 2.0f;
 constexpr uint32_t TEXT_LINE_HEIGHT = 16;
@@ -49,6 +51,7 @@ enum class BenchmarkScene
     RECTS,
     SPRITES_ONE_TEXTURE,
     SPRITES_MIXED_TEXTURES,
+    SPRITES_SHADER_SWITCHES,
     TEXT,
 };
 
@@ -57,7 +60,15 @@ struct BenchmarkCase
     const char* name;
     BenchmarkScene scene;
     uint32_t count;
+    uint32_t sprites_per_shader = 0;
 };
+
+// A cheap custom shader for the shader-switching cases: the default with red and blue swapped.
+constexpr const char* SWAP_SHADER_SOURCE =
+    "float4 ps_main(PsIn input) : SV_TARGET\n"
+    "{\n"
+    "    return (sample_slot(input.texture_slot, input.uv) * input.color).bgra;\n"
+    "}\n";
 
 constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "rects 1k", BenchmarkScene::RECTS, 1000 },
@@ -66,6 +77,8 @@ constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "sprites 10k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 10000 },
     { "sprites 100k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 100000 },
     { "sprites 10k, 3 textures mixed", BenchmarkScene::SPRITES_MIXED_TEXTURES, 10000 },
+    { "sprites 10k, shader every 100", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 100 },
+    { "sprites 10k, shader every 10", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 10 },
     { "text 2k chars", BenchmarkScene::TEXT, 2000 },
     { "text 20k chars", BenchmarkScene::TEXT, 20000 },
 };
@@ -78,22 +91,26 @@ struct BenchmarkResult
     double percentile_99_milliseconds;
     double record_milliseconds;
     double max_milliseconds;
-    double max_record_milliseconds;
     double gpu_milliseconds;
-    uint32_t max_frame;
+};
+
+// What the scenes draw with.
+struct BenchmarkAssets
+{
+    Font font;
+    RendererTextureHandle textures[TEXTURE_COUNT];
+    RendererShaderHandle swap_shader;
 };
 
 static bool benchmark_create_textures(RendererState* renderer, RendererTextureHandle* textures);
 static void benchmark_draw_scene(RendererState* renderer,
-                                 const Font& font,
+                                 const BenchmarkAssets& assets,
                                  const BenchmarkCase& benchmark_case,
-                                 const RendererTextureHandle* textures,
                                  uint32_t frame);
 static bool benchmark_run_case(PlatformState* platform,
                                RendererState* renderer,
-                               const Font& font,
+                               const BenchmarkAssets& assets,
                                const BenchmarkCase& benchmark_case,
-                               const RendererTextureHandle* textures,
                                BenchmarkResult* result);
 static RendererRect benchmark_scatter_rect(uint32_t index, uint32_t frame, float size);
 
@@ -125,8 +142,8 @@ int main()
         return 1;
     }
 
-    RendererTextureHandle textures[TEXTURE_COUNT] = {};
-    if (!benchmark_create_textures(&renderer, textures))
+    BenchmarkAssets assets = {};
+    if (!benchmark_create_textures(&renderer, assets.textures))
     {
         renderer_shutdown(&renderer);
         platform_shutdown(&platform);
@@ -135,8 +152,9 @@ int main()
 
     platform_show_window(&platform);
 
-    Font font = {};
-    if (!font_init(&font, &renderer))
+    assets.swap_shader = renderer_create_shader(&renderer, "swap", SWAP_SHADER_SOURCE,
+                                                strlen(SWAP_SHADER_SOURCE));
+    if (!font_init(&assets.font, &renderer) || assets.swap_shader.value == 0)
     {
         renderer_shutdown(&renderer);
         platform_shutdown(&platform);
@@ -147,7 +165,7 @@ int main()
     for (const BenchmarkCase& benchmark_case : BENCHMARK_CASES)
     {
         BenchmarkResult result = {};
-        if (!benchmark_run_case(&platform, &renderer, font, benchmark_case, textures, &result))
+        if (!benchmark_run_case(&platform, &renderer, assets, benchmark_case, &result))
         {
             log_error("Benchmark stopped: the window was closed");
             exit_code = 1;
@@ -191,8 +209,8 @@ static bool benchmark_create_textures(RendererState* renderer, RendererTextureHa
         {
             for (int32_t x = 0; x < TEXTURE_SIZE; ++x)
             {
-                // A checkerboard of 4x4 cells, so sampling mistakes are visible.
-                bool light = ((x / 4) + (y / 4)) % 2 == 0;
+                // A checkerboard, so sampling mistakes are visible.
+                bool light = ((x / CHECKER_CELL) + (y / CHECKER_CELL)) % 2 == 0;
                 uint8_t level = light ? CHANNEL_MAX : CHANNEL_DARK;
                 uint8_t* pixel = &pixels[(y * TEXTURE_SIZE + x) * RGBA_BYTES_PER_PIXEL];
                 pixel[0] = (uint8_t)(level * tint.red);
@@ -219,9 +237,8 @@ static bool benchmark_create_textures(RendererState* renderer, RendererTextureHa
 }
 
 static void benchmark_draw_scene(RendererState* renderer,
-                                 const Font& font,
+                                 const BenchmarkAssets& assets,
                                  const BenchmarkCase& benchmark_case,
-                                 const RendererTextureHandle* textures,
                                  uint32_t frame)
 {
     switch (benchmark_case.scene)
@@ -240,7 +257,7 @@ static void benchmark_draw_scene(RendererState* renderer,
             for (uint32_t index = 0; index < benchmark_case.count; ++index)
             {
                 RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
-                renderer_draw_texture(renderer, textures[0], rect);
+                renderer_draw_texture(renderer, assets.textures[0], rect);
             }
             break;
 
@@ -248,7 +265,20 @@ static void benchmark_draw_scene(RendererState* renderer,
             for (uint32_t index = 0; index < benchmark_case.count; ++index)
             {
                 RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
-                renderer_draw_texture(renderer, textures[index % TEXTURE_COUNT], rect);
+                renderer_draw_texture(renderer, assets.textures[index % TEXTURE_COUNT], rect);
+            }
+            break;
+
+        case BenchmarkScene::SPRITES_SHADER_SWITCHES:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                // Alternate between the default and the custom shader every few sprites.
+                bool custom = (index / benchmark_case.sprites_per_shader) % 2 == 1;
+                RendererShaderHandle shader = custom ? assets.swap_shader : RendererShaderHandle{};
+                renderer_set_shader(renderer, shader);
+
+                RendererRect rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                renderer_draw_texture(renderer, assets.textures[0], rect);
             }
             break;
 
@@ -260,7 +290,7 @@ static void benchmark_draw_scene(RendererState* renderer,
                 uint32_t line_top = line * TEXT_LINE_HEIGHT;
                 float x = (float)((line * SCATTER_PRIME_X + frame) % TEXT_RANGE_X);
                 float y = (float)(line_top % (uint32_t)WINDOW_HEIGHT);
-                font_draw_text(renderer, font, TEXT_LINE, x, y, TEXT_SCALE, TEXT_COLOR);
+                font_draw_text(renderer, assets.font, TEXT_LINE, x, y, TEXT_SCALE, TEXT_COLOR);
             }
             break;
         }
@@ -269,9 +299,8 @@ static void benchmark_draw_scene(RendererState* renderer,
 
 static bool benchmark_run_case(PlatformState* platform,
                                RendererState* renderer,
-                               const Font& font,
+                               const BenchmarkAssets& assets,
                                const BenchmarkCase& benchmark_case,
-                               const RendererTextureHandle* textures,
                                BenchmarkResult* result)
 {
     std::array<double, MAX_MEASURED_FRAMES> frame_milliseconds = {};
@@ -279,7 +308,6 @@ static bool benchmark_run_case(PlatformState* platform,
     double record_total = 0.0;
     double gpu_total = 0.0;
     uint32_t gpu_samples = 0;
-    double max_record = 0.0;
     double warmup_end = platform_get_seconds(*platform) + WARMUP_SECONDS;
     double measure_start = 0.0;
 
@@ -295,7 +323,7 @@ static bool benchmark_run_case(PlatformState* platform,
         }
 
         renderer_begin_frame(renderer, CLEAR_COLOR);
-        benchmark_draw_scene(renderer, font, benchmark_case, textures, frame);
+        benchmark_draw_scene(renderer, assets, benchmark_case, frame);
         double recorded = platform_get_seconds(*platform);
         renderer_end_frame(renderer);
 
@@ -317,10 +345,7 @@ static bool benchmark_run_case(PlatformState* platform,
             gpu_total += gpu_time.milliseconds;
             gpu_samples += 1;
         }
-        if (record_milliseconds > max_record)
-        {
-            max_record = record_milliseconds;
-        }
+
         measured_frames += 1;
 
         bool enough_time = frame_end - measure_start >= MEASURE_SECONDS;
@@ -342,7 +367,6 @@ static bool benchmark_run_case(PlatformState* platform,
         if (frame_milliseconds[index] > result->max_milliseconds)
         {
             result->max_milliseconds = frame_milliseconds[index];
-            result->max_frame = index;
         }
     }
 
@@ -353,7 +377,6 @@ static bool benchmark_run_case(PlatformState* platform,
     result->renderer_stats = renderer_get_frame_stats(*renderer);
     result->average_milliseconds = total / (double)measured_frames;
     result->record_milliseconds = record_total / (double)measured_frames;
-    result->max_record_milliseconds = max_record;
     result->gpu_milliseconds = gpu_samples > 0 ? gpu_total / (double)gpu_samples : 0.0;
     result->percentile_99_milliseconds = frame_milliseconds[percentile_index];
     return true;

@@ -8,6 +8,7 @@
 #include <dxgi1_6.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 // One quad batcher: every draw call writes a quad (4 vertices) straight into the mapped GPU
@@ -18,11 +19,23 @@
 
 constexpr uint32_t DIRECTX11_MAX_TEXTURES = 256;
 
-// A texture handle's value is (generation << TEXTURE_GENERATION_SHIFT) | (slot + 1).
-constexpr uint32_t TEXTURE_GENERATION_SHIFT = 16;
-constexpr uint32_t TEXTURE_SLOT_MASK = (1u << TEXTURE_GENERATION_SHIFT) - 1;
-constexpr uint32_t TEXTURE_GENERATION_MASK = 0xffff;
-static_assert(DIRECTX11_MAX_TEXTURES < TEXTURE_SLOT_MASK, "texture slots must fit the handle");
+// Shader slot 0 is the default shader; handle value 0 means it.
+constexpr uint32_t DIRECTX11_MAX_SHADERS = 64;
+constexpr uint32_t DEFAULT_SHADER_SLOT = 0;
+
+// The header and a shader's source are joined in one buffer to compile.
+constexpr uint32_t SHADER_SOURCE_MAX = 65536;
+constexpr uint32_t SHADER_LINE_DIRECTIVE_MAX = 192;
+
+// A texture handle's value is (generation << HANDLE_GENERATION_SHIFT) | (slot + 1).
+// A shader handle's value is (generation << HANDLE_GENERATION_SHIFT) | slot, slot 0 being the
+// default shader.
+constexpr uint32_t HANDLE_GENERATION_SHIFT = 16;
+constexpr uint32_t HANDLE_SLOT_MASK = (1u << HANDLE_GENERATION_SHIFT) - 1;
+constexpr uint32_t HANDLE_GENERATION_MASK = 0xffff;
+static_assert(DIRECTX11_MAX_TEXTURES < HANDLE_SLOT_MASK, "texture slots must fit the handle");
+static_assert(DIRECTX11_MAX_SHADERS < HANDLE_SLOT_MASK, "shader slots must fit the handle");
+// The shader header declares textures[8] and switches over 8 slots; change both together.
 constexpr uint32_t BATCH_TEXTURE_SLOTS = 8;
 constexpr uint32_t VERTICES_PER_QUAD = 4;
 constexpr uint32_t INDICES_PER_QUAD = 6;
@@ -45,6 +58,12 @@ constexpr DWORD FRAME_WAIT_TIMEOUT_MILLISECONDS = 1000;
 constexpr DXGI_FORMAT BACK_BUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr float COLOR_CHANNEL_MAX = 255.0f;
+constexpr uint32_t GREEN_SHIFT = 8;
+constexpr uint32_t BLUE_SHIFT = 16;
+constexpr uint32_t ALPHA_SHIFT = 24;
+
+// Device coordinates run from -1 to 1 across the screen.
+constexpr float DEVICE_SPAN = 2.0f;
 constexpr int ADAPTER_NAME_LENGTH = 128;
 
 // GPU timestamps are read back a few frames later, so each frame in flight has its own queries.
@@ -54,11 +73,17 @@ constexpr SIZE_T DEBUG_MESSAGE_MAX_SIZE = 4096;
 constexpr uint32_t WHITE_PIXEL = 0xffffffff;
 constexpr UINT ALL_SAMPLES = 0xffffffff;
 
-constexpr const char* SHADER_SOURCE =
+// Put in front of every shader. Pixel shaders only add ps_main.
+constexpr const char* SHADER_HEADER =
     "cbuffer FrameConstants : register(b0)\n"
     "{\n"
     "    float2 pixels_to_device;\n"
-    "    float2 unused;\n"
+    "    float2 screen_size;\n"
+    "};\n"
+    "\n"
+    "cbuffer ShaderParameters : register(b1)\n"
+    "{\n"
+    "    float4 parameters[4];\n"
     "};\n"
     "\n"
     "Texture2D textures[8] : register(t0);\n"
@@ -108,8 +133,9 @@ constexpr const char* SHADER_SOURCE =
     "        case 6: return textures[6].SampleLevel(point_sampler, uv, 0);\n"
     "        default: return textures[7].SampleLevel(point_sampler, uv, 0);\n"
     "    }\n"
-    "}\n"
-    "\n"
+    "}\n";
+
+constexpr const char* DEFAULT_PIXEL_SOURCE =
     "float4 ps_main(PsIn input) : SV_TARGET\n"
     "{\n"
     "    return sample_slot(input.texture_slot, input.uv) * input.color;\n"
@@ -129,8 +155,15 @@ struct Directx11FrameConstants
 {
     float pixels_to_device_x;
     float pixels_to_device_y;
-    float unused_x;
-    float unused_y;
+    float screen_width;
+    float screen_height;
+};
+
+// A shader slot; the generation works like a texture's.
+struct Directx11Shader
+{
+    ID3D11PixelShader* shader;
+    uint32_t generation;
 };
 
 // A texture slot. The generation counts how often the slot was reused, so handles to an older
@@ -165,7 +198,6 @@ struct Directx11State
     bool presented_since_wait;
     ID3D11RenderTargetView* render_target;
     ID3D11VertexShader* vertex_shader;
-    ID3D11PixelShader* pixel_shader;
     ID3D11InputLayout* input_layout;
     ID3D11SamplerState* sampler;
     ID3D11BlendState* blend_state;
@@ -173,6 +205,11 @@ struct Directx11State
     ID3D11Buffer* vertex_buffer;
     ID3D11Buffer* index_buffer;
     ID3D11Buffer* constant_buffer;
+    ID3D11Buffer* parameter_buffer;
+
+    // Slots up to shader_count have been used; a slot with no shader is free.
+    Directx11Shader shaders[DIRECTX11_MAX_SHADERS];
+    uint32_t shader_count;
 
     // Slots up to texture_count have been used; a slot with no view is free.
     Directx11Texture textures[DIRECTX11_MAX_TEXTURES];
@@ -185,6 +222,10 @@ struct Directx11State
     bool tearing_supported;
     bool device_lost;
 
+    // Set when mapping the vertex buffer fails; draws are dropped until the next frame instead
+    // of retrying (and logging) once per quad.
+    bool batch_map_failed;
+
     // Debug builds only: the debug layer's message queue, drained into the log every frame.
     ID3D11InfoQueue* info_queue;
 
@@ -193,6 +234,12 @@ struct Directx11State
     uint32_t batch_quad_count;
     uint32_t batch_textures[BATCH_TEXTURE_SLOTS];
     uint32_t batch_texture_count;
+
+    // The shader and parameters for quads recorded from now on. Changing either flushes.
+    RendererShaderHandle batch_shader;
+    RendererShaderParameters batch_parameters;
+    RendererShaderParameters uploaded_parameters;
+    bool parameters_uploaded;
     uint32_t vertex_ring_quad_offset;
 
     RendererFrameStats frame_stats;
@@ -213,10 +260,9 @@ constexpr D3D11_INPUT_ELEMENT_DESC INPUT_ELEMENTS[] = {
       D3D11_INPUT_PER_VERTEX_DATA, 0 },
 };
 
+// The shaders are shader model 5.0, which needs feature level 11_0.
 constexpr D3D_FEATURE_LEVEL FEATURE_LEVELS[] = {
     D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_10_0,
 };
 
 // The renderer is single-instance: there is one window and one device.
@@ -225,12 +271,27 @@ static Directx11State directx11_state;
 // The quad index pattern, filled once at init and uploaded to an immutable index buffer.
 static uint16_t quad_indices[BATCH_MAX_INDICES];
 
+// Where the shader header and a shader's source are joined before compiling.
+static char shader_build_buffer[SHADER_SOURCE_MAX];
+
 static IDXGIAdapter1* directx11_find_fast_adapter();
 static bool directx11_create_device(Directx11State* directx11);
 static bool directx11_create_swap_chain(Directx11State* directx11, HWND window);
 static bool directx11_create_render_target(Directx11State* directx11);
-static bool directx11_compile_shader(const char* entry, const char* target, ID3DBlob** blob);
+static bool directx11_compile_shader(const char* source,
+                                     uint64_t source_length,
+                                     const char* name,
+                                     const char* entry,
+                                     const char* target,
+                                     ID3DBlob** blob);
+static bool directx11_create_pixel_shader(Directx11State* directx11,
+                                          const char* name,
+                                          const char* source,
+                                          uint64_t source_length,
+                                          ID3D11PixelShader** shader);
 static bool directx11_create_shaders(Directx11State* directx11);
+static Directx11Shader* directx11_find_shader(Directx11State* directx11,
+                                              RendererShaderHandle shader);
 static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
 static void directx11_update_frame_constants(Directx11State* directx11);
@@ -345,7 +406,7 @@ void renderer_wait_for_frame(RendererState* renderer)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
 
-    if (!directx11->presented_since_wait)
+    if (!directx11->presented_since_wait || directx11->device_lost)
     {
         return;
     }
@@ -359,6 +420,10 @@ void renderer_wait_for_frame(RendererState* renderer)
     if (wait == WAIT_TIMEOUT)
     {
         log_warning("Waited over %lu ms for the swap chain", FRAME_WAIT_TIMEOUT_MILLISECONDS);
+    }
+    else if (wait == WAIT_FAILED)
+    {
+        log_error("Waiting for the swap chain failed (%lu)", GetLastError());
     }
 }
 
@@ -380,6 +445,10 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
         directx11->context->Begin(timer->disjoint);
         directx11->context->End(timer->start);
     }
+
+    directx11->batch_shader = {};
+    directx11->batch_parameters = {};
+    directx11->batch_map_failed = false;
 
     directx11_bind_pipeline(directx11);
     directx11->context->ClearRenderTargetView(directx11->render_target, clear_rgba);
@@ -494,8 +563,97 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
     }
 
     RendererTextureHandle handle = {};
-    handle.value = (texture->generation << TEXTURE_GENERATION_SHIFT) | (slot + 1);
+    handle.value = (texture->generation << HANDLE_GENERATION_SHIFT) | (slot + 1);
     return handle;
+}
+
+RendererShaderHandle renderer_create_shader(RendererState* renderer,
+                                            const char* name,
+                                            const char* source,
+                                            uint64_t source_length)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    // Reuse a freed slot before growing the table; slot 0 is the default shader.
+    uint32_t slot = DEFAULT_SHADER_SLOT + 1;
+    while (slot < directx11->shader_count && directx11->shaders[slot].shader)
+    {
+        slot += 1;
+    }
+
+    if (slot >= DIRECTX11_MAX_SHADERS)
+    {
+        log_error("Shader '%s': the shader table is full (%u shaders)", name,
+                  DIRECTX11_MAX_SHADERS);
+        return {};
+    }
+
+    Directx11Shader* entry = directx11->shaders + slot;
+    if (!directx11_create_pixel_shader(directx11, name, source, source_length, &entry->shader))
+    {
+        return {};
+    }
+
+    if (slot == directx11->shader_count)
+    {
+        directx11->shader_count += 1;
+    }
+
+    RendererShaderHandle handle = {};
+    handle.value = (entry->generation << HANDLE_GENERATION_SHIFT) | slot;
+    return handle;
+}
+
+void renderer_destroy_shader(RendererState* renderer, RendererShaderHandle shader)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    Directx11Shader* entry = directx11_find_shader(directx11, shader);
+    if (!entry || entry == directx11->shaders + DEFAULT_SHADER_SLOT)
+    {
+        return;
+    }
+
+    // Quads already recorded with it are drawn first; later ones use the default.
+    if (directx11->batch_shader.value == shader.value)
+    {
+        directx11_flush(directx11);
+        directx11->batch_shader = {};
+    }
+
+    directx11_release((IUnknown**)&entry->shader);
+    entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
+}
+
+void renderer_set_shader(RendererState* renderer, RendererShaderHandle shader)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (!directx11_find_shader(directx11, shader))
+    {
+        shader = {};
+    }
+
+    if (shader.value == directx11->batch_shader.value)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_shader = shader;
+}
+
+void renderer_set_shader_parameters(RendererState* renderer,
+                                    const RendererShaderParameters& parameters)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (memcmp(&parameters, &directx11->batch_parameters, sizeof(parameters)) == 0)
+    {
+        return;
+    }
+
+    directx11_flush(directx11);
+    directx11->batch_parameters = parameters;
 }
 
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture)
@@ -519,7 +677,7 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
 
     directx11_release((IUnknown**)&entry->view);
     directx11_release((IUnknown**)&entry->texture);
-    entry->generation = (entry->generation + 1) & TEXTURE_GENERATION_MASK;
+    entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
 }
 
 void renderer_draw_texture(RendererState* renderer,
@@ -576,6 +734,72 @@ void renderer_draw_texture_region(RendererState* renderer,
     corners[3] = { rect.x, bottom, u_left, v_bottom, packed, slot };
 }
 
+bool renderer_capture_frame(RendererState* renderer,
+                            uint8_t* rgba_pixels,
+                            uint64_t capacity,
+                            int32_t* width,
+                            int32_t* height)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    directx11_flush(directx11);
+
+    *width = directx11->width;
+    *height = directx11->height;
+    uint64_t row_bytes = (uint64_t)directx11->width * RGBA_BYTES_PER_PIXEL;
+    if (capacity < row_bytes * (uint64_t)directx11->height)
+    {
+        log_error("Frame capture needs %llu bytes, got %llu",
+                  row_bytes * (uint64_t)directx11->height, capacity);
+        return false;
+    }
+
+    ID3D11Texture2D* back_buffer = nullptr;
+    HRESULT result = directx11->swap_chain->GetBuffer(0,
+                                                      __uuidof(ID3D11Texture2D),
+                                                      (void**)&back_buffer);
+    if (!directx11_check_result(directx11, result, "Getting the back buffer to capture"))
+    {
+        return false;
+    }
+
+    // The back buffer can't be read by the CPU, so it is copied to a readable texture first.
+    D3D11_TEXTURE2D_DESC staging_description = {};
+    back_buffer->GetDesc(&staging_description);
+    staging_description.Usage = D3D11_USAGE_STAGING;
+    staging_description.BindFlags = 0;
+    staging_description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_description.MiscFlags = 0;
+
+    ID3D11Texture2D* staging = nullptr;
+    result = directx11->device->CreateTexture2D(&staging_description, nullptr, &staging);
+    if (!directx11_check_result(directx11, result, "Creating the capture texture"))
+    {
+        back_buffer->Release();
+        return false;
+    }
+
+    directx11->context->CopyResource(staging, back_buffer);
+    back_buffer->Release();
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    result = directx11->context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (!directx11_check_result(directx11, result, "Reading the captured frame"))
+    {
+        staging->Release();
+        return false;
+    }
+
+    for (int32_t row = 0; row < directx11->height; ++row)
+    {
+        const uint8_t* source = (const uint8_t*)mapped.pData + (uint64_t)row * mapped.RowPitch;
+        memcpy(rgba_pixels + (uint64_t)row * row_bytes, source, (size_t)row_bytes);
+    }
+
+    directx11->context->Unmap(staging, 0);
+    staging->Release();
+    return true;
+}
+
 void renderer_end_frame(RendererState* renderer)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
@@ -618,6 +842,12 @@ RendererFrameStats renderer_get_frame_stats(const RendererState& renderer)
 {
     const Directx11State* directx11 = (const Directx11State*)renderer.backend;
     return directx11->last_frame_stats;
+}
+
+bool renderer_is_device_lost(const RendererState& renderer)
+{
+    const Directx11State* directx11 = (const Directx11State*)renderer.backend;
+    return directx11->device_lost;
 }
 
 RendererGpuTime renderer_get_gpu_time(const RendererState& renderer)
@@ -705,8 +935,12 @@ static bool directx11_create_device(Directx11State* directx11)
 
     if (SUCCEEDED(result) && (flags & D3D11_CREATE_DEVICE_DEBUG))
     {
-        directx11->device->QueryInterface(__uuidof(ID3D11InfoQueue),
-                                          (void**)&directx11->info_queue);
+        HRESULT queue_result = directx11->device->QueryInterface(__uuidof(ID3D11InfoQueue),
+                                                                 (void**)&directx11->info_queue);
+        if (FAILED(queue_result))
+        {
+            log_warning("D3D11 debug messages won't be logged: no info queue");
+        }
     }
 
     if (adapter)
@@ -797,12 +1031,19 @@ static bool directx11_create_swap_chain(Directx11State* directx11, HWND window)
     if (SUCCEEDED(result))
     {
         directx11->frame_latency_waitable = directx11->swap_chain->GetFrameLatencyWaitableObject();
+        if (!directx11->frame_latency_waitable)
+        {
+            result = E_FAIL;
+        }
     }
 
     if (SUCCEEDED(result))
     {
         // The engine handles fullscreen itself; Alt+Enter must not switch modes behind its back.
-        factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+        if (FAILED(factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER)))
+        {
+            log_warning("Alt+Enter could not be disabled for the window");
+        }
     }
 
     directx11_release((IUnknown**)&swap_chain);
@@ -832,7 +1073,12 @@ static bool directx11_create_render_target(Directx11State* directx11)
     return directx11_check_result(directx11, result, "CreateRenderTargetView");
 }
 
-static bool directx11_compile_shader(const char* entry, const char* target, ID3DBlob** blob)
+static bool directx11_compile_shader(const char* source,
+                                     uint64_t source_length,
+                                     const char* name,
+                                     const char* entry,
+                                     const char* target,
+                                     ID3DBlob** blob)
 {
     UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
 #ifndef NDEBUG
@@ -842,8 +1088,8 @@ static bool directx11_compile_shader(const char* entry, const char* target, ID3D
 #endif
 
     ID3DBlob* errors = nullptr;
-    HRESULT result = D3DCompile(SHADER_SOURCE, strlen(SHADER_SOURCE), "renderer", nullptr,
-                                nullptr, entry, target, flags, 0, blob, &errors);
+    HRESULT result = D3DCompile(source, (SIZE_T)source_length, name, nullptr, nullptr,
+                                entry, target, flags, 0, blob, &errors);
 
     if (errors)
     {
@@ -853,26 +1099,68 @@ static bool directx11_compile_shader(const char* entry, const char* target, ID3D
 
     if (FAILED(result))
     {
-        log_error("Shader '%s' (%s) failed to compile", entry, target);
+        log_error("Shader '%s' (%s) failed to compile", name, target);
         return false;
     }
 
     return true;
 }
 
-static bool directx11_create_shaders(Directx11State* directx11)
+// Compiles the shader header followed by source as a pixel shader. A #line directive makes
+// compiler errors point at the line in source, under name.
+static bool directx11_create_pixel_shader(Directx11State* directx11,
+                                          const char* name,
+                                          const char* source,
+                                          uint64_t source_length,
+                                          ID3D11PixelShader** shader)
 {
-    ID3DBlob* vertex_blob = nullptr;
-    ID3DBlob* pixel_blob = nullptr;
+    uint64_t header_length = strlen(SHADER_HEADER);
+    char line_directive[SHADER_LINE_DIRECTIVE_MAX];
+    int directive_length = snprintf(line_directive, sizeof(line_directive),
+                                    "#line 1 \"%s\"\n", name);
 
-    if (!directx11_compile_shader("vs_main", "vs_5_0", &vertex_blob))
+    if (directive_length <= 0 || directive_length >= (int)sizeof(line_directive))
+    {
+        log_error("Shader name '%s' is too long", name);
+        return false;
+    }
+
+    uint64_t total = header_length + (uint64_t)directive_length + source_length;
+    if (total > SHADER_SOURCE_MAX)
+    {
+        log_error("Shader '%s' is too long (%llu bytes, the most is %u)", name,
+                  source_length, SHADER_SOURCE_MAX - (uint32_t)header_length);
+        return false;
+    }
+
+    char* cursor = shader_build_buffer;
+    memcpy(cursor, SHADER_HEADER, (size_t)header_length);
+    cursor += header_length;
+    memcpy(cursor, line_directive, (size_t)directive_length);
+    cursor += directive_length;
+    memcpy(cursor, source, (size_t)source_length);
+
+    ID3DBlob* blob = nullptr;
+    if (!directx11_compile_shader(shader_build_buffer, total, name, "ps_main", "ps_5_0", &blob))
     {
         return false;
     }
 
-    if (!directx11_compile_shader("ps_main", "ps_5_0", &pixel_blob))
+    HRESULT result = directx11->device->CreatePixelShader(blob->GetBufferPointer(),
+                                                          blob->GetBufferSize(),
+                                                          nullptr,
+                                                          shader);
+    blob->Release();
+
+    return directx11_check_result(directx11, result, "CreatePixelShader");
+}
+
+static bool directx11_create_shaders(Directx11State* directx11)
+{
+    ID3DBlob* vertex_blob = nullptr;
+    if (!directx11_compile_shader(SHADER_HEADER, strlen(SHADER_HEADER), "renderer",
+                                  "vs_main", "vs_5_0", &vertex_blob))
     {
-        vertex_blob->Release();
         return false;
     }
 
@@ -885,14 +1173,6 @@ static bool directx11_create_shaders(Directx11State* directx11)
                                                            &directx11->vertex_shader);
     if (SUCCEEDED(result))
     {
-        result = directx11->device->CreatePixelShader(pixel_blob->GetBufferPointer(),
-                                                      pixel_blob->GetBufferSize(),
-                                                      nullptr,
-                                                      &directx11->pixel_shader);
-    }
-
-    if (SUCCEEDED(result))
-    {
         result = directx11->device->CreateInputLayout(INPUT_ELEMENTS,
                                                       ARRAYSIZE(INPUT_ELEMENTS),
                                                       vertex_code,
@@ -901,9 +1181,43 @@ static bool directx11_create_shaders(Directx11State* directx11)
     }
 
     vertex_blob->Release();
-    pixel_blob->Release();
 
-    return directx11_check_result(directx11, result, "Creating shaders and input layout");
+    if (!directx11_check_result(directx11, result, "Creating the vertex shader and layout"))
+    {
+        return false;
+    }
+
+    Directx11Shader* default_shader = directx11->shaders + DEFAULT_SHADER_SLOT;
+    if (!directx11_create_pixel_shader(directx11, "default", DEFAULT_PIXEL_SOURCE,
+                                       strlen(DEFAULT_PIXEL_SOURCE), &default_shader->shader))
+    {
+        return false;
+    }
+
+    directx11->shader_count = DEFAULT_SHADER_SLOT + 1;
+    return true;
+}
+
+// Returns the live shader a handle refers to (slot 0 for handle 0), or nullptr for a destroyed
+// shader or garbage.
+static Directx11Shader* directx11_find_shader(Directx11State* directx11,
+                                              RendererShaderHandle shader)
+{
+    uint32_t slot = shader.value & HANDLE_SLOT_MASK;
+    uint32_t generation = shader.value >> HANDLE_GENERATION_SHIFT;
+
+    if (slot >= directx11->shader_count)
+    {
+        return nullptr;
+    }
+
+    Directx11Shader* entry = directx11->shaders + slot;
+    if (!entry->shader || entry->generation != generation)
+    {
+        return nullptr;
+    }
+
+    return entry;
 }
 
 static bool directx11_create_states(Directx11State* directx11)
@@ -1004,14 +1318,30 @@ static bool directx11_create_buffers(Directx11State* directx11)
     result = directx11->device->CreateBuffer(&constant_description,
                                              nullptr,
                                              &directx11->constant_buffer);
-    return directx11_check_result(directx11, result, "Creating the constant buffer");
+    if (!directx11_check_result(directx11, result, "Creating the constant buffer"))
+    {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC parameter_description = {};
+    parameter_description.ByteWidth = sizeof(RendererShaderParameters);
+    parameter_description.Usage = D3D11_USAGE_DYNAMIC;
+    parameter_description.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    parameter_description.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    result = directx11->device->CreateBuffer(&parameter_description,
+                                             nullptr,
+                                             &directx11->parameter_buffer);
+    return directx11_check_result(directx11, result, "Creating the shader parameter buffer");
 }
 
 static void directx11_update_frame_constants(Directx11State* directx11)
 {
     Directx11FrameConstants constants = {};
-    constants.pixels_to_device_x = 2.0f / (float)directx11->width;
-    constants.pixels_to_device_y = 2.0f / (float)directx11->height;
+    constants.pixels_to_device_x = DEVICE_SPAN / (float)directx11->width;
+    constants.pixels_to_device_y = DEVICE_SPAN / (float)directx11->height;
+    constants.screen_width = (float)directx11->width;
+    constants.screen_height = (float)directx11->height;
     directx11->context->UpdateSubresource(directx11->constant_buffer, 0, nullptr,
                                           &constants, 0, 0);
 }
@@ -1030,8 +1360,14 @@ static void directx11_log_debug_messages(Directx11State* directx11)
     for (UINT64 index = 0; index < count; ++index)
     {
         SIZE_T size = 0;
-        if (FAILED(queue->GetMessage(index, nullptr, &size)) || size > DEBUG_MESSAGE_MAX_SIZE)
+        if (FAILED(queue->GetMessage(index, nullptr, &size)))
         {
+            continue;
+        }
+
+        if (size > DEBUG_MESSAGE_MAX_SIZE)
+        {
+            log_warning("D3D11: a %llu-byte debug message was too long to show", (uint64_t)size);
             continue;
         }
 
@@ -1100,9 +1436,10 @@ static void directx11_read_gpu_timers(Directx11State* directx11)
 {
     ID3D11DeviceContext* context = directx11->context;
 
-    for (uint32_t offset = 1; offset <= GPU_TIMER_FRAMES; ++offset)
+    for (uint32_t offset = 0; offset < GPU_TIMER_FRAMES; ++offset)
     {
-        // Oldest first, so the newest finished frame is read last.
+        // gpu_timer_frame is the oldest timer (the next to be reused), so this goes oldest first
+        // and the newest finished frame is read last.
         uint32_t index = (directx11->gpu_timer_frame + offset) % GPU_TIMER_FRAMES;
         Directx11GpuTimer* timer = &directx11->gpu_timers[index];
         if (!timer->pending)
@@ -1155,7 +1492,8 @@ static void directx11_bind_pipeline(Directx11State* directx11)
     context->IASetIndexBuffer(directx11->index_buffer, DXGI_FORMAT_R16_UINT, 0);
     context->VSSetShader(directx11->vertex_shader, nullptr, 0);
     context->VSSetConstantBuffers(0, 1, &directx11->constant_buffer);
-    context->PSSetShader(directx11->pixel_shader, nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &directx11->constant_buffer);
+    context->PSSetConstantBuffers(1, 1, &directx11->parameter_buffer);
     context->PSSetSamplers(0, 1, &directx11->sampler);
     context->RSSetState(directx11->rasterizer_state);
     context->RSSetViewports(1, &viewport);
@@ -1167,8 +1505,8 @@ static void directx11_bind_pipeline(Directx11State* directx11)
 static Directx11Texture* directx11_find_texture(Directx11State* directx11,
                                                 RendererTextureHandle texture)
 {
-    uint32_t slot_plus_one = texture.value & TEXTURE_SLOT_MASK;
-    uint32_t generation = texture.value >> TEXTURE_GENERATION_SHIFT;
+    uint32_t slot_plus_one = texture.value & HANDLE_SLOT_MASK;
+    uint32_t generation = texture.value >> HANDLE_GENERATION_SHIFT;
 
     if (slot_plus_one == 0 || slot_plus_one > directx11->texture_count)
     {
@@ -1210,7 +1548,7 @@ static uint32_t directx11_texture_slot(Directx11State* directx11, uint32_t textu
 // Maps the next free part of the vertex ring for a new batch. Returns false on failure.
 static bool directx11_open_batch(Directx11State* directx11)
 {
-    if (directx11->device_lost)
+    if (directx11->device_lost || directx11->batch_map_failed)
     {
         return false;
     }
@@ -1226,6 +1564,7 @@ static bool directx11_open_batch(Directx11State* directx11)
     HRESULT result = directx11->context->Map(directx11->vertex_buffer, 0, map_type, 0, &mapped);
     if (!directx11_check_result(directx11, result, "Mapping the vertex buffer"))
     {
+        directx11->batch_map_failed = true;
         return false;
     }
 
@@ -1291,7 +1630,32 @@ static void directx11_flush(Directx11State* directx11)
         }
     }
 
+    // A shader destroyed since it was set falls back to the default.
+    Directx11Shader* shader = directx11_find_shader(directx11, directx11->batch_shader);
+    if (!shader)
+    {
+        shader = directx11->shaders + DEFAULT_SHADER_SLOT;
+    }
+
+    bool parameters_changed = memcmp(&directx11->batch_parameters,
+                                     &directx11->uploaded_parameters,
+                                     sizeof(RendererShaderParameters)) != 0;
+    if (!directx11->parameters_uploaded || parameters_changed)
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        HRESULT result = directx11->context->Map(directx11->parameter_buffer, 0,
+                                                 D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (directx11_check_result(directx11, result, "Mapping the shader parameters"))
+        {
+            memcpy(mapped.pData, &directx11->batch_parameters, sizeof(RendererShaderParameters));
+            directx11->context->Unmap(directx11->parameter_buffer, 0);
+            directx11->uploaded_parameters = directx11->batch_parameters;
+            directx11->parameters_uploaded = true;
+        }
+    }
+
     uint32_t first_vertex = directx11->vertex_ring_quad_offset * VERTICES_PER_QUAD;
+    directx11->context->PSSetShader(shader->shader, nullptr, 0);
     directx11->context->PSSetShaderResources(0, BATCH_TEXTURE_SLOTS, views);
     directx11->context->DrawIndexed(quad_count * INDICES_PER_QUAD, 0, (INT)first_vertex);
 
@@ -1304,9 +1668,9 @@ static void directx11_flush(Directx11State* directx11)
 static uint32_t directx11_pack_color(RendererColor color)
 {
     return directx11_pack_channel(color.red) |
-           (directx11_pack_channel(color.green) << 8) |
-           (directx11_pack_channel(color.blue) << 16) |
-           (directx11_pack_channel(color.alpha) << 24);
+           (directx11_pack_channel(color.green) << GREEN_SHIFT) |
+           (directx11_pack_channel(color.blue) << BLUE_SHIFT) |
+           (directx11_pack_channel(color.alpha) << ALPHA_SHIFT);
 }
 
 // Converts a 0-1 channel to a rounded byte, clamping values outside the range.
@@ -1374,6 +1738,7 @@ static void directx11_release_all(Directx11State* directx11)
         directx11_release((IUnknown**)&timer.disjoint);
     }
 
+    directx11_release((IUnknown**)&directx11->parameter_buffer);
     directx11_release((IUnknown**)&directx11->constant_buffer);
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);
@@ -1381,7 +1746,11 @@ static void directx11_release_all(Directx11State* directx11)
     directx11_release((IUnknown**)&directx11->blend_state);
     directx11_release((IUnknown**)&directx11->sampler);
     directx11_release((IUnknown**)&directx11->input_layout);
-    directx11_release((IUnknown**)&directx11->pixel_shader);
+    for (uint32_t index = directx11->shader_count; index > 0; --index)
+    {
+        directx11_release((IUnknown**)&directx11->shaders[index - 1].shader);
+    }
+
     directx11_release((IUnknown**)&directx11->vertex_shader);
     directx11_release((IUnknown**)&directx11->render_target);
     if (directx11->frame_latency_waitable)

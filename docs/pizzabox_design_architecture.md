@@ -52,6 +52,7 @@ GameState (contains all systems)
 ### Renderer System (DirectX 11)
 - Quad batch renderer (position + UV + color + texture slot). Up to 8 textures per batch; untextured shapes use a 1x1 white texture.
 - Texture regions (`renderer_draw_texture_region`) for atlases and sprite sheets.
+- Custom pixel shaders from HLSL text files in `resources/shaders/`; changing shader or shader parameters starts a new batch.
 - Camera (orthographic).
 
 ### Memory Allocator

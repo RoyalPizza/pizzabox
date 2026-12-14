@@ -19,6 +19,7 @@ constexpr uint64_t WAV_FMT_CHANNELS_OFFSET = 2;
 constexpr uint64_t WAV_FMT_SAMPLE_RATE_OFFSET = 4;
 constexpr uint64_t WAV_FMT_BITS_PER_SAMPLE_OFFSET = 14;
 constexpr uint32_t BITS_PER_BYTE = 8;
+constexpr size_t WAV_CHUNK_ID_SIZE = 4;
 
 static AudioVoice* audio_choose_voice(AudioManager* audio);
 static bool audio_create_voice(AudioManager* audio, AudioVoice* slot, const AudioSound& sound);
@@ -100,8 +101,8 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
     *sound = {};
 
     bool is_wav = wav_data_size >= WAV_MIN_FILE_SIZE &&
-                  memcmp(wav_data, "RIFF", 4) == 0 &&
-                  memcmp(wav_data + WAV_RIFF_TYPE_OFFSET, "WAVE", 4) == 0;
+                  memcmp(wav_data, "RIFF", WAV_CHUNK_ID_SIZE) == 0 &&
+                  memcmp(wav_data + WAV_RIFF_TYPE_OFFSET, "WAVE", WAV_CHUNK_ID_SIZE) == 0;
 
     if (!is_wav)
     {
@@ -126,7 +127,7 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
             return false;
         }
 
-        if (memcmp(chunk, "fmt ", 4) == 0)
+        if (memcmp(chunk, "fmt ", WAV_CHUNK_ID_SIZE) == 0)
         {
             if (chunk_size < WAV_FMT_MIN_SIZE)
             {
@@ -137,7 +138,7 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
             audio_read_format(sound, wav_data + cursor, &audio_format);
             found_format = true;
         }
-        else if (memcmp(chunk, "data", 4) == 0)
+        else if (memcmp(chunk, "data", WAV_CHUNK_ID_SIZE) == 0)
         {
             sound->sample_data = wav_data + cursor;
             sound->sample_data_size = chunk_size;
@@ -189,8 +190,17 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
     }
 
     // The voice may still be playing a sound that is being cut off.
-    slot->voice->Stop(0);
-    slot->voice->FlushSourceBuffers();
+    HRESULT result = slot->voice->Stop(0);
+    if (SUCCEEDED(result))
+    {
+        result = slot->voice->FlushSourceBuffers();
+    }
+
+    if (FAILED(result))
+    {
+        log_error("Stopping a voice failed (0x%08lx)", (unsigned long)result);
+        return false;
+    }
 
     XAUDIO2_BUFFER buffer = {};
     buffer.AudioBytes = sound.sample_data_size;
@@ -198,7 +208,7 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
     buffer.Flags = XAUDIO2_END_OF_STREAM;
     buffer.LoopCount = loop ? XAUDIO2_LOOP_INFINITE : 0;
 
-    HRESULT result = slot->voice->SubmitSourceBuffer(&buffer);
+    result = slot->voice->SubmitSourceBuffer(&buffer);
     if (SUCCEEDED(result))
     {
         result = slot->voice->Start(0);

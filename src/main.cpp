@@ -22,6 +22,10 @@ constexpr uint64_t LEVEL_ARENA_SIZE = 64 * MEGABYTE;
 constexpr const char* RESOURCE_PACK_PATH = "data.pak";
 constexpr RendererColor CLEAR_COLOR = { 0.05f, 0.06f, 0.08f };
 
+// The demo draws the last block with this shader.
+constexpr const char* DEMO_SHADER_PATH = "resources/shaders/shimmer.hlsl";
+constexpr uint32_t DEMO_SHADED_TEXTURE = 2;
+
 constexpr const char* MUSIC_PATH = "resources/audio/music_loop.wav";
 constexpr uint32_t SOUND_EFFECT_COUNT = 2;
 constexpr const char* SOUND_EFFECT_PATHS[SOUND_EFFECT_COUNT] = {
@@ -113,6 +117,7 @@ static void demo_draw(RendererState* renderer,
                       const GameState& game,
                       float step_blend,
                       const RendererTextureHandle* textures,
+                      RendererShaderHandle shimmer,
                       const DemoStats& stats);
 
 int main()
@@ -172,6 +177,9 @@ int main()
     RendererTextureHandle textures[DEMO_TEXTURE_COUNT] = {};
     demo_load_textures(&resources, textures);
 
+    // Without the shader the block is drawn plain.
+    RendererShaderHandle shimmer = resource_manager_load_shader(&resources, DEMO_SHADER_PATH);
+
     AudioManager audio = {};
     DemoAudio demo_audio = {};
     if (audio_init(&audio))
@@ -181,6 +189,9 @@ int main()
     }
 
     log_info("Ready in %.1f ms", platform_get_seconds(platform) * MILLISECONDS_PER_SECOND);
+
+    // Startup time isn't game time: without this the first frame would catch up on it.
+    platform_get_delta_seconds(&platform);
 
     DemoStats stats = {};
     float step_accumulator = 0.0f;
@@ -214,6 +225,12 @@ int main()
             continue;
         }
 
+        if (renderer_is_device_lost(renderer))
+        {
+            log_error("Stopping: the GPU device was lost");
+            break;
+        }
+
         if (!renderer_resize(&renderer, platform.width, platform.height))
         {
             log_error("Stopping: the renderer could not resize");
@@ -239,7 +256,7 @@ int main()
         demo_update_stats(&stats, renderer, delta_seconds);
 
         float step_blend = step_accumulator / GAME_STEP_SECONDS;
-        demo_draw(&renderer, font, game, step_blend, textures, stats);
+        demo_draw(&renderer, font, game, step_blend, textures, shimmer, stats);
 
         // The window stays hidden until the first frame is ready, so it never shows up blank.
         if (!window_shown)
@@ -370,6 +387,7 @@ static void demo_draw(RendererState* renderer,
                       const GameState& game,
                       float step_blend,
                       const RendererTextureHandle* textures,
+                      RendererShaderHandle shimmer,
                       const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
@@ -391,7 +409,16 @@ static void demo_draw(RendererState* renderer,
 
     for (uint32_t index = 0; index < DEMO_TEXTURE_COUNT; ++index)
     {
+        if (index == DEMO_SHADED_TEXTURE)
+        {
+            RendererShaderParameters parameters = {};
+            parameters.values[0] = game.elapsed_seconds;
+            renderer_set_shader(renderer, shimmer);
+            renderer_set_shader_parameters(renderer, parameters);
+        }
+
         renderer_draw_texture(renderer, textures[index], DEMO_TEXTURES[index].rect);
+        renderer_set_shader(renderer, RendererShaderHandle{});
     }
 
     for (const DemoText& text : DEMO_TEXTS)

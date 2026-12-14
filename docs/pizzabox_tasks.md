@@ -80,7 +80,10 @@
 - Demo: Escape quits, V toggles vsync.
 - `renderer_destroy_texture`: freed slots are reused; handles carry a generation so a stale handle draws nothing.
 - Fixed: arena allocations were aligned by offset, not address, so alignments above malloc's 16 bytes were wrong.
-- `bin/engine_tests.exe`: texture lifetime, font measuring and arena checks; exits non-zero on failure.
+- `bin/engine_tests.exe`: texture and shader lifetime, shader output read back pixel by pixel, batching, font measuring and arena checks; every shipped shader must compile. Exits non-zero on failure.
+- Custom pixel shaders: HLSL files (`resources/shaders/*.hlsl`, packed as `SHADER`) that only write `ps_main`; the engine header gives `PsIn`, `sample_slot`, `parameters[4]` and `screen_size`. `renderer_create_shader` / `set_shader` / `set_shader_parameters` / `destroy_shader`; a shader change splits the batch (1000 switches a frame cost ~0.16 ms). Compile errors are logged with the shader's own file and line; a bad shader falls back to the default.
+- `renderer_capture_frame` reads the frame back (screenshots, tests).
+- Fixed after review: device loss is reported (`renderer_is_device_lost`) and the demo quits instead of hanging; Alt/F10 no longer open the window menu; left/right Shift/Ctrl/Alt; first frame no longer catches up on startup time; GPU timer read order; one log line per failed map instead of one per quad; feature level 11_0 required (the shaders are SM 5.0).
 - Known: on this laptop (locked screen, hybrid GPU) the GPU occasionally stalls ~0.5 s, usually when load jumps. It happens inside the driver, not the engine.
 
 | Scene | Before | After |

@@ -16,4 +16,5 @@ enum class ResourceType : uint32_t
 {
     TEXTURE = 1,
     AUDIO = 2,
+    SHADER = 3,
 };
