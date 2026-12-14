@@ -262,10 +262,11 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             win32_set_key(wparam, false);
             break;
 
-        // Releasing Alt or F10 would open the window menu, a modal loop that stops the game.
-        // Only that keyboard-opened menu is blocked; Alt+F4 and the mouse still work.
+        // Alt, F10, Alt+Space and Alt+letter would open the window menu (a modal loop that stops
+        // the game) or beep. Keyboard menu access is blocked; Alt+F4 is SC_CLOSE and still
+        // works, as does the mouse.
         case WM_SYSCOMMAND:
-            if ((wparam & SYSCOMMAND_MASK) == SC_KEYMENU && lparam == 0)
+            if ((wparam & SYSCOMMAND_MASK) == SC_KEYMENU)
             {
                 return 0;
             }

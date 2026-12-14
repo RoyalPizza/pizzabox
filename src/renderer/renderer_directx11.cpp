@@ -73,6 +73,10 @@ constexpr SIZE_T DEBUG_MESSAGE_MAX_SIZE = 4096;
 constexpr uint32_t WHITE_PIXEL = 0xffffffff;
 constexpr UINT ALL_SAMPLES = 0xffffffff;
 
+// The header declares parameters as float4 parameters[4]: 64 bytes, a multiple of 16 as constant
+// buffers require.
+static_assert(sizeof(RendererShaderParameters) == 64, "shader parameters must match the header");
+
 // Put in front of every shader. Pixel shaders only add ps_main.
 constexpr const char* SHADER_HEADER =
     "cbuffer FrameConstants : register(b0)\n"
@@ -833,8 +837,12 @@ void renderer_end_frame(RendererState* renderer)
         flags = DXGI_PRESENT_ALLOW_TEARING;
     }
 
+    // Only a present that queued a frame signals the waitable object later.
     HRESULT result = directx11->swap_chain->Present(sync_interval, flags);
-    directx11->presented_since_wait = true;
+    if (SUCCEEDED(result))
+    {
+        directx11->presented_since_wait = true;
+    }
     directx11_check_result(directx11, result, "IDXGISwapChain::Present");
 }
 
@@ -1128,8 +1136,8 @@ static bool directx11_create_pixel_shader(Directx11State* directx11,
     uint64_t total = header_length + (uint64_t)directive_length + source_length;
     if (total > SHADER_SOURCE_MAX)
     {
-        log_error("Shader '%s' is too long (%llu bytes, the most is %u)", name,
-                  source_length, SHADER_SOURCE_MAX - (uint32_t)header_length);
+        log_error("Shader '%s' is too long (%llu bytes, the most is %llu)", name,
+                  source_length, SHADER_SOURCE_MAX - header_length - (uint64_t)directive_length);
         return false;
     }
 
@@ -1645,13 +1653,16 @@ static void directx11_flush(Directx11State* directx11)
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         HRESULT result = directx11->context->Map(directx11->parameter_buffer, 0,
                                                  D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (directx11_check_result(directx11, result, "Mapping the shader parameters"))
+        // Drawing with another batch's parameters would be wrong; drop the batch instead.
+        if (!directx11_check_result(directx11, result, "Mapping the shader parameters"))
         {
-            memcpy(mapped.pData, &directx11->batch_parameters, sizeof(RendererShaderParameters));
-            directx11->context->Unmap(directx11->parameter_buffer, 0);
-            directx11->uploaded_parameters = directx11->batch_parameters;
-            directx11->parameters_uploaded = true;
+            return;
         }
+
+        memcpy(mapped.pData, &directx11->batch_parameters, sizeof(RendererShaderParameters));
+        directx11->context->Unmap(directx11->parameter_buffer, 0);
+        directx11->uploaded_parameters = directx11->batch_parameters;
+        directx11->parameters_uploaded = true;
     }
 
     uint32_t first_vertex = directx11->vertex_ring_quad_offset * VERTICES_PER_QUAD;

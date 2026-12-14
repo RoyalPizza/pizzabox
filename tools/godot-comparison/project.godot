@@ -1,0 +1,24 @@
+; Godot side of the pizzabox vs Godot benchmark. Run with run.bat.
+
+config_version=5
+
+[application]
+
+config/name="pizzabox comparison"
+run/main_scene="res://main.tscn"
+run/max_fps=0
+
+[debug]
+
+settings/stdout/print_fps=false
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/size/resizable=false
+window/vsync/vsync_mode=0
+
+[rendering]
+
+textures/canvas_textures/default_texture_filter=0

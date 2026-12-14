@@ -27,6 +27,10 @@ constexpr uint32_t FRAME_BYTES = WINDOW_SIZE * WINDOW_SIZE * RGBA_BYTES_PER_PIXE
 constexpr uint32_t SHADER_FILE_MAX = 16384;
 constexpr uint8_t CHANNEL_MAX = 255;
 
+// Pixel tests draw squares on a grid and read back the pixel at each square's center.
+constexpr float SQUARE_SIZE = 16.0f;
+constexpr int32_t SQUARE_CENTER = 8;
+
 // Every shader the game ships must compile.
 constexpr const char* SHIPPED_SHADERS[] = {
     "resources/shaders/shimmer.hlsl",
@@ -80,6 +84,8 @@ static RendererShaderHandle test_create_shader(RendererState* renderer,
                                                const char* name,
                                                const char* source);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
+static RendererRect test_square(int32_t column, int32_t row);
+static bool test_square_is(const uint8_t* pixels, int32_t column, int32_t row, TestColor color);
 static void test_shader_pixels(TestRun* run, RendererState* renderer);
 static void test_shader_batching(TestRun* run, RendererState* renderer);
 static void test_shader_lifetime(TestRun* run, RendererState* renderer);
@@ -114,7 +120,6 @@ int main()
         return 1;
     }
 
-    renderer_wait_for_frame(&renderer);
     test_texture_lifetime(&run, &renderer);
     test_shader_pixels(&run, &renderer);
     test_shader_batching(&run, &renderer);
@@ -239,6 +244,18 @@ static RendererShaderHandle test_create_shader(RendererState* renderer,
     return renderer_create_shader(renderer, name, source, strlen(source));
 }
 
+static RendererRect test_square(int32_t column, int32_t row)
+{
+    return RendererRect{ (float)column * SQUARE_SIZE, (float)row * SQUARE_SIZE,
+                         SQUARE_SIZE, SQUARE_SIZE };
+}
+
+static bool test_square_is(const uint8_t* pixels, int32_t column, int32_t row, TestColor color)
+{
+    int32_t size = (int32_t)SQUARE_SIZE;
+    return test_pixel_is(pixels, column * size + SQUARE_CENTER, row * size + SQUARE_CENTER, color);
+}
+
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color)
 {
     const uint8_t* pixel = pixels + (y * WINDOW_SIZE + x) * RGBA_BYTES_PER_PIXEL;
@@ -257,24 +274,24 @@ static void test_shader_pixels(TestRun* run, RendererState* renderer)
     // Four 16x16 squares in the top row: default white, red shader, parameter shader set to
     // green, swizzle shader over a red rect (comes out blue).
     renderer_begin_frame(renderer, RendererColor{ 0.0f, 0.0f, 0.0f });
-    renderer_draw_rect(renderer, RendererRect{ 0, 0, 16, 16 }, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
 
     renderer_set_shader(renderer, red);
-    renderer_draw_rect(renderer, RendererRect{ 16, 0, 16, 16 }, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(1, 0), RendererColor{ 1, 1, 1 });
 
     RendererShaderParameters green = {};
     green.values[1] = 1.0f;
     green.values[3] = 1.0f;
     renderer_set_shader(renderer, parameter);
     renderer_set_shader_parameters(renderer, green);
-    renderer_draw_rect(renderer, RendererRect{ 32, 0, 16, 16 }, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(2, 0), RendererColor{ 1, 1, 1 });
 
     renderer_set_shader(renderer, swizzle);
-    renderer_draw_rect(renderer, RendererRect{ 48, 0, 16, 16 }, RendererColor{ 1, 0, 0 });
+    renderer_draw_rect(renderer, test_square(3, 0), RendererColor{ 1, 0, 0 });
 
     // Back to the default: a red rect stays red.
     renderer_set_shader(renderer, RendererShaderHandle{});
-    renderer_draw_rect(renderer, RendererRect{ 0, 16, 16, 16 }, RendererColor{ 1, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 1), RendererColor{ 1, 0, 0 });
 
     std::array<uint8_t, FRAME_BYTES> pixels = {};
     int32_t width = 0;
@@ -296,15 +313,15 @@ static void test_shader_pixels(TestRun* run, RendererState* renderer)
     TestColor blue_color = { 0, 0, CHANNEL_MAX };
     TestColor black = { 0, 0, 0 };
 
-    test_check(run, test_pixel_is(pixels.data(), 8, 8, white), "the default shader draws");
-    test_check(run, test_pixel_is(pixels.data(), 24, 8, red_color), "a custom shader draws");
-    test_check(run, test_pixel_is(pixels.data(), 40, 8, green_color),
+    test_check(run, test_square_is(pixels.data(), 0, 0, white), "the default shader draws");
+    test_check(run, test_square_is(pixels.data(), 1, 0, red_color), "a custom shader draws");
+    test_check(run, test_square_is(pixels.data(), 2, 0, green_color),
                "shader parameters reach the shader");
-    test_check(run, test_pixel_is(pixels.data(), 56, 8, blue_color),
+    test_check(run, test_square_is(pixels.data(), 3, 0, blue_color),
                "a custom shader can use sample_slot and the vertex color");
-    test_check(run, test_pixel_is(pixels.data(), 8, 24, red_color),
+    test_check(run, test_square_is(pixels.data(), 0, 1, red_color),
                "setting handle 0 goes back to the default shader");
-    test_check(run, test_pixel_is(pixels.data(), 40, 40, black), "nothing draws outside");
+    test_check(run, test_square_is(pixels.data(), 2, 2, black), "nothing draws outside");
 
     renderer_destroy_shader(renderer, swizzle);
     renderer_destroy_shader(renderer, parameter);
@@ -385,14 +402,14 @@ static void test_shader_lifetime(TestRun* run, RendererState* renderer)
 
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
     renderer_set_shader(renderer, first);
-    renderer_draw_rect(renderer, RendererRect{ 0, 0, 16, 16 }, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
     std::array<uint8_t, FRAME_BYTES> pixels = {};
     int32_t width = 0;
     int32_t height = 0;
     bool captured = renderer_capture_frame(renderer, pixels.data(), pixels.size(),
                                            &width, &height);
     renderer_end_frame(renderer);
-    test_check(run, captured && test_pixel_is(pixels.data(), 8, 8,
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0,
                                               TestColor{ CHANNEL_MAX, CHANNEL_MAX, CHANNEL_MAX }),
                "a stale shader handle draws with the default shader");
 
@@ -419,10 +436,10 @@ static void test_shader_lifetime(TestRun* run, RendererState* renderer)
 
     renderer_destroy_shader(renderer, RendererShaderHandle{});
     renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
-    renderer_draw_rect(renderer, RendererRect{ 0, 0, 16, 16 }, RendererColor{ 1, 1, 1 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
     captured = renderer_capture_frame(renderer, pixels.data(), pixels.size(), &width, &height);
     renderer_end_frame(renderer);
-    test_check(run, captured && test_pixel_is(pixels.data(), 8, 8,
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0,
                                               TestColor{ CHANNEL_MAX, CHANNEL_MAX, CHANNEL_MAX }),
                "the default shader can't be destroyed");
 }
@@ -438,7 +455,10 @@ static void test_shipped_shaders(TestRun* run, RendererState* renderer)
         if (file)
         {
             length = fread(source.data(), 1, source.size(), file);
-            fclose(file);
+            if (fclose(file) != 0)
+            {
+                length = 0;
+            }
         }
 
         RendererShaderHandle shader = renderer_create_shader(renderer, path, source.data(),

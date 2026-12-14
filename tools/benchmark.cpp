@@ -74,6 +74,7 @@ constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "rects 1k", BenchmarkScene::RECTS, 1000 },
     { "rects 10k", BenchmarkScene::RECTS, 10000 },
     { "rects 100k", BenchmarkScene::RECTS, 100000 },
+    { "sprites 1k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 1000 },
     { "sprites 10k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 10000 },
     { "sprites 100k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 100000 },
     { "sprites 10k, 3 textures mixed", BenchmarkScene::SPRITES_MIXED_TEXTURES, 10000 },
@@ -322,6 +323,7 @@ static bool benchmark_run_case(PlatformState* platform,
             return false;
         }
 
+        double record_start = platform_get_seconds(*platform);
         renderer_begin_frame(renderer, CLEAR_COLOR);
         benchmark_draw_scene(renderer, assets, benchmark_case, frame);
         double recorded = platform_get_seconds(*platform);
@@ -336,7 +338,7 @@ static bool benchmark_run_case(PlatformState* platform,
         }
 
         frame_milliseconds[measured_frames] = (frame_end - frame_start) * MILLISECONDS_PER_SECOND;
-        double record_milliseconds = (recorded - frame_start) * MILLISECONDS_PER_SECOND;
+        double record_milliseconds = (recorded - record_start) * MILLISECONDS_PER_SECOND;
         record_total += record_milliseconds;
 
         RendererGpuTime gpu_time = renderer_get_gpu_time(*renderer);
