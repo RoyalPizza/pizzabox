@@ -1090,16 +1090,27 @@ void renderer_draw_texture(RendererState* renderer,
                            RendererTextureHandle texture,
                            RendererRect rect)
 {
+    // The most common draw, so it is written out: the whole texture, untinted, one lookup.
     Directx11State* directx11 = (Directx11State*)renderer->backend;
-    const Directx11Texture* entry = directx11_find_texture(directx11, texture);
-    if (!entry)
+    if (!directx11_find_texture(directx11, texture))
     {
         return;
     }
 
-    RendererRect source = { 0.0f, 0.0f, (float)entry->width, (float)entry->height };
-    RendererColor white = { 1.0f, 1.0f, 1.0f, 1.0f };
-    renderer_draw_texture_region(renderer, texture, rect, source, white);
+    uint32_t slot = 0;
+    Directx11Vertex* corners = directx11_reserve_quad(directx11, texture.value, &slot);
+    if (!corners)
+    {
+        return;
+    }
+
+    float right = rect.x + rect.width;
+    float bottom = rect.y + rect.height;
+
+    corners[0] = { rect.x, rect.y, 0.0f, 0.0f, WHITE_PIXEL, slot };
+    corners[1] = { right, rect.y, 1.0f, 0.0f, WHITE_PIXEL, slot };
+    corners[2] = { right, bottom, 1.0f, 1.0f, WHITE_PIXEL, slot };
+    corners[3] = { rect.x, bottom, 0.0f, 1.0f, WHITE_PIXEL, slot };
 }
 
 void renderer_draw_texture_region(RendererState* renderer,
