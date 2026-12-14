@@ -93,6 +93,12 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 19: Updatable Textures
+**Status:** Done.
+
+- `RendererTextureDescription.updatable` (default false) and `renderer_update_texture(texture, x, y, width, height, pixels)`. The batch is drawn first if it uses the texture, so earlier quads keep the old pixels. SMOOTH textures are premultiplied and get new mipmaps. Non-updatable textures and out-of-bounds regions are refused.
+- Tests: before/after in one frame, partial region, whole texture, SMOOTH with mipmaps, refusals (143 checks).
+
 ## Goal 18: Debug Shapes
 **Status:** Done.
 

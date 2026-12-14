@@ -139,6 +139,7 @@ struct Directx11Texture
 
     // SMOOTH textures are premultiplied, mipmapped and sampled with filtering.
     bool smooth;
+    bool updatable;
     int32_t width;
     int32_t height;
     uint32_t generation;
@@ -313,7 +314,9 @@ static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
 static void directx11_upload_premultiplied(Directx11State* directx11,
                                            ID3D11Texture2D* texture,
-                                           const RendererTextureDescription& description);
+                                           D3D11_BOX region,
+                                           const void* rgba_pixels);
+static void directx11_flush_if_using(Directx11State* directx11, uint32_t texture_value);
 static bool directx11_create_target_texture(Directx11State* directx11,
                                            int32_t width,
                                            int32_t height,
@@ -784,7 +787,8 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
     texture_description.ArraySize = 1;
     texture_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     texture_description.SampleDesc.Count = 1;
-    texture_description.Usage = smooth ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
+    bool writable = smooth || description.updatable;
+    texture_description.Usage = writable ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
     texture_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     if (smooth)
     {
@@ -829,11 +833,17 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 
     if (smooth)
     {
-        directx11_upload_premultiplied(directx11, texture->texture, description);
+        D3D11_BOX whole = {};
+        whole.right = (UINT)description.width;
+        whole.bottom = (UINT)description.height;
+        whole.back = 1;
+        directx11_upload_premultiplied(directx11, texture->texture, whole,
+                                       description.rgba_pixels);
         directx11->context->GenerateMips(texture->view);
     }
 
     texture->smooth = smooth;
+    texture->updatable = description.updatable;
     texture->width = description.width;
     texture->height = description.height;
     if (slot == directx11->texture_count)
@@ -1106,6 +1116,53 @@ void renderer_draw_mesh(RendererState* renderer,
                        third_color, slot };
         corners[3] = corners[2];
     }
+}
+
+bool renderer_update_texture(RendererState* renderer,
+                             RendererTextureHandle texture,
+                             int32_t x,
+                             int32_t y,
+                             int32_t width,
+                             int32_t height,
+                             const void* rgba_pixels)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    Directx11Texture* entry = directx11_find_texture(directx11, texture);
+    if (!entry || !entry->updatable)
+    {
+        log_error("renderer_update_texture: not a live updatable texture");
+        return false;
+    }
+
+    bool inside = x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= entry->width &&
+                  y + height <= entry->height;
+    if (!inside || !rgba_pixels)
+    {
+        log_error("renderer_update_texture: region %d,%d %dx%d is outside the %dx%d texture",
+                  x, y, width, height, entry->width, entry->height);
+        return false;
+    }
+
+    directx11_flush_if_using(directx11, texture.value);
+
+    D3D11_BOX region = {};
+    region.left = (UINT)x;
+    region.top = (UINT)y;
+    region.right = (UINT)(x + width);
+    region.bottom = (UINT)(y + height);
+    region.back = 1;
+
+    // SMOOTH textures are stored premultiplied and need their mipmaps made again.
+    if (entry->smooth)
+    {
+        directx11_upload_premultiplied(directx11, entry->texture, region, rgba_pixels);
+        directx11->context->GenerateMips(entry->view);
+        return true;
+    }
+
+    UINT row_bytes = (UINT)width * RGBA_BYTES_PER_PIXEL;
+    directx11->context->UpdateSubresource(entry->texture, 0, &region, rgba_pixels, row_bytes, 0);
+    return true;
 }
 
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture)
@@ -1777,12 +1834,14 @@ static bool directx11_create_buffers(Directx11State* directx11)
 // scratch buffer a band of rows at a time, so nothing is allocated.
 static void directx11_upload_premultiplied(Directx11State* directx11,
                                            ID3D11Texture2D* texture,
-                                           const RendererTextureDescription& description)
+                                           D3D11_BOX region,
+                                           const void* rgba_pixels)
 {
-    uint32_t row_bytes = (uint32_t)description.width * RGBA_BYTES_PER_PIXEL;
+    uint32_t width = region.right - region.left;
+    uint32_t height = region.bottom - region.top;
+    uint32_t row_bytes = width * RGBA_BYTES_PER_PIXEL;
     uint32_t band_rows = (uint32_t)sizeof(premultiply_scratch) / row_bytes;
-    const uint8_t* source = (const uint8_t*)description.rgba_pixels;
-    uint32_t height = (uint32_t)description.height;
+    const uint8_t* source = (const uint8_t*)rgba_pixels;
 
     for (uint32_t first_row = 0; first_row < height; first_row += band_rows)
     {
@@ -1802,12 +1861,33 @@ static void directx11_upload_premultiplied(Directx11State* directx11,
             premultiply_scratch[index + ALPHA_BYTE] = (uint8_t)alpha;
         }
 
-        D3D11_BOX box = {};
-        box.right = (UINT)description.width;
-        box.top = first_row;
-        box.bottom = first_row + rows;
-        box.back = 1;
+        D3D11_BOX box = region;
+        box.top = region.top + first_row;
+        box.bottom = box.top + rows;
         directx11->context->UpdateSubresource(texture, 0, &box, premultiply_scratch, row_bytes, 0);
+    }
+}
+
+// Draws the open batch if it uses the texture (as a quad's texture or a shader texture), so
+// quads recorded before a change to the texture show it as it was.
+static void directx11_flush_if_using(Directx11State* directx11, uint32_t texture_value)
+{
+    for (uint32_t slot = 0; slot < directx11->batch_texture_count; ++slot)
+    {
+        if (directx11->batch_textures[slot] == texture_value)
+        {
+            directx11_flush(directx11);
+            return;
+        }
+    }
+
+    for (RendererTextureHandle shader_texture : directx11->batch_shader_textures)
+    {
+        if (shader_texture.value == texture_value && directx11->batch_quad_count > 0)
+        {
+            directx11_flush(directx11);
+            return;
+        }
     }
 }
 
@@ -1865,6 +1945,7 @@ static bool directx11_create_target_texture(Directx11State* directx11,
     directx11->context->ClearRenderTargetView(texture->target_view, TRANSPARENT_COLOR);
 
     texture->smooth = false;
+    texture->updatable = false;
     texture->width = width;
     texture->height = height;
     if (slot == directx11->texture_count)

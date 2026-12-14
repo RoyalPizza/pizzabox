@@ -94,6 +94,10 @@ struct RendererTextureDescription
     int32_t height;
     const void* rgba_pixels;
     RendererTextureFilter filter = RendererTextureFilter::PIXEL;
+
+    // Whether renderer_update_texture may change its pixels later (a generated map, a paint
+    // canvas). Textures that never change are faster left at false.
+    bool updatable = false;
 };
 
 struct RendererColor
@@ -309,6 +313,17 @@ void renderer_draw_mesh(RendererState* renderer,
                         uint32_t vertex_count,
                         const uint16_t* indices,
                         uint32_t index_count);
+
+// Replaces the width x height pixels at (x, y) of an updatable texture with rgba_pixels (rows
+// top to bottom, 4 bytes a pixel). Quads drawn earlier in the frame still show the old pixels.
+// Returns false and logs if the texture isn't updatable or the region is outside it.
+bool renderer_update_texture(RendererState* renderer,
+                             RendererTextureHandle texture,
+                             int32_t x,
+                             int32_t y,
+                             int32_t width,
+                             int32_t height,
+                             const void* rgba_pixels);
 
 // Releases a texture. Ignores invalid handles.
 void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle texture);

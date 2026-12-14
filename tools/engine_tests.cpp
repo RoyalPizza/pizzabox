@@ -103,6 +103,10 @@ constexpr uint32_t IMPOSSIBLE_SAMPLES = 64;
 constexpr int32_t RESIZED_WINDOW = 48;
 constexpr uint32_t MIN_PARTIAL_PIXELS = 20;
 
+// Texture update tests write blue over part of the red/green texture.
+constexpr uint32_t BLUE_PIXEL = 0xffff0000;
+constexpr uint32_t BLUE_PIXELS[] = { BLUE_PIXEL, BLUE_PIXEL };
+
 // The mask: white on the left keeps, black on the right cuts.
 constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
@@ -149,6 +153,7 @@ static void test_smooth_textures(TestRun* run, RendererState* renderer);
 static void test_shader_textures(TestRun* run, RendererState* renderer);
 static void test_meshes(TestRun* run, RendererState* renderer);
 static void test_shapes(TestRun* run, RendererState* renderer);
+static void test_texture_updates(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run,
                              RendererState* renderer,
                              const PlatformState& platform);
@@ -207,6 +212,7 @@ int main()
     test_shader_textures(&run, &renderer);
     test_meshes(&run, &renderer);
     test_shapes(&run, &renderer);
+    test_texture_updates(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
@@ -1592,4 +1598,74 @@ static void test_shapes(TestRun* run, RendererState* renderer)
                         test_pixel_is(pixels.data(), 48, 32, black),
                "a ring draws its band and leaves the middle and outside");
     test_check(run, stats.draw_calls == 1, "shapes batch with each other");
+}
+
+static void test_texture_updates(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor blue = { 0, 0, CHANNEL_MAX };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererRect first_row = { 0, 0, 2 * SQUARE_SIZE, SQUARE_SIZE };
+    RendererRect second_row = { 0, SQUARE_SIZE, 2 * SQUARE_SIZE, SQUARE_SIZE };
+
+    RendererTextureDescription description = { 2, 1, RED_GREEN_PIXELS };
+    description.updatable = true;
+    RendererTextureHandle canvas = renderer_create_texture(renderer, description);
+    test_check(run, canvas.value != 0, "an updatable texture can be created");
+
+    // Drawn, then its left texel turned blue, then drawn again in the same frame: the first draw
+    // keeps the old pixels, the second shows the new one, the right texel is untouched.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, canvas, first_row);
+    bool updated = renderer_update_texture(renderer, canvas, 0, 0, 1, 1, BLUE_PIXELS);
+    renderer_draw_texture(renderer, canvas, second_row);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, updated, "an updatable texture can be updated");
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, green),
+               "quads drawn before an update keep the old pixels");
+    test_check(run, captured && test_square_is(pixels.data(), 0, 1, blue) &&
+                        test_square_is(pixels.data(), 1, 1, green),
+               "quads drawn after an update show the new pixels, only in the region");
+
+    // The whole texture at once; then the change lasts into later frames.
+    updated = renderer_update_texture(renderer, canvas, 0, 0, 2, 1, BLUE_PIXELS);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, canvas, first_row);
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, updated && captured && test_square_is(pixels.data(), 0, 0, blue) &&
+                        test_square_is(pixels.data(), 1, 0, blue),
+               "a whole-texture update lasts into later frames");
+
+    // A SMOOTH updatable texture: the new pixels show (premultiplied, with mipmaps remade).
+    RendererTextureDescription smooth_description = { 2, 1, RED_GREEN_PIXELS };
+    smooth_description.filter = RendererTextureFilter::SMOOTH;
+    smooth_description.updatable = true;
+    RendererTextureHandle smooth = renderer_create_texture(renderer, smooth_description);
+    updated = renderer_update_texture(renderer, smooth, 0, 0, 2, 1, BLUE_PIXELS);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, smooth, first_row);
+    renderer_draw_texture(renderer, smooth, RendererRect{ 0, 2 * SQUARE_SIZE, 2, 2 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    const uint8_t* small = pixels.data() + (2 * (int32_t)SQUARE_SIZE * WINDOW_SIZE) *
+                                               RGBA_BYTES_PER_PIXEL;
+    test_check(run, updated && captured && test_square_is(pixels.data(), 0, 0, blue) &&
+                        small[2] == CHANNEL_MAX && small[0] == 0,
+               "a SMOOTH texture's update shows, mipmaps included");
+
+    // Refusals: a texture that isn't updatable, a region outside the texture.
+    log_info("The next errors are expected: the test makes updates that must be refused");
+    RendererTextureDescription fixed_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureHandle fixed = renderer_create_texture(renderer, fixed_description);
+    test_check(run, !renderer_update_texture(renderer, fixed, 0, 0, 1, 1, BLUE_PIXELS),
+               "a texture that isn't updatable refuses updates");
+    test_check(run, !renderer_update_texture(renderer, canvas, 1, 0, 2, 1, BLUE_PIXELS) &&
+                        !renderer_update_texture(renderer, canvas, -1, 0, 1, 1, BLUE_PIXELS),
+               "an update outside the texture is refused");
+
+    renderer_destroy_texture(renderer, fixed);
+    renderer_destroy_texture(renderer, smooth);
+    renderer_destroy_texture(renderer, canvas);
 }
