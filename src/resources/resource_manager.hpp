@@ -42,15 +42,18 @@ void resource_manager_init(ResourceManager* manager,
                            RendererState* renderer,
                            const char* pack_path);
 
-// Loads a PPM texture from the pack or disk, or returns the one already loaded.
-// Returns a handle with value 0 and logs an error on failure.
+// Loads a PPM texture from the pack or disk, or returns the one already loaded. The file's bytes
+// are not kept (the GPU has the texture). Returns a handle with value 0 and logs an error on
+// failure (missing or broken file, path longer than PAK_MAX_PATH_LENGTH - 1, table full).
 RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, const char* path);
 
-// Finds a compiled shader (.cso) in the pack or loads it from disk and creates it.
-// Returns handle 0 and logs an error on failure.
+// Finds a compiled shader (.cso) in the pack or loads it from disk and creates it; each call
+// creates a new shader. The file's bytes are not kept. Returns handle 0 and logs an error on
+// failure.
 RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, const char* path);
 
-// Finds a WAV file's bytes in the pack or loads them from disk.
+// Finds a WAV file's bytes in the pack or loads them from disk. A loose file's bytes stay in the
+// arena (sounds play from them); each call loads it again, so load each sound once.
 // Returns false and logs an error on failure.
 bool resource_manager_load_audio(ResourceManager* manager,
                                  const char* path,

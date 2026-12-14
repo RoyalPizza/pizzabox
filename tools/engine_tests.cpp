@@ -1,3 +1,4 @@
+#include "audio/audio.hpp"
 #include "core/file.hpp"
 #include "core/game.hpp"
 #include "core/log.hpp"
@@ -7,6 +8,7 @@
 #include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
 #include "renderer/shapes.hpp"
+#include "resources/resource_manager.hpp"
 #include "ui/font.hpp"
 
 // The tests drive a virtual SDL gamepad, so they include SDL too (the engine only does in
@@ -31,6 +33,54 @@ constexpr uint32_t TEST_PIXEL = 0xff00ff00;
 constexpr uint32_t MANY_TEXTURES = 1000;
 constexpr uint64_t TEST_ARENA_SIZE = 8192;
 constexpr uint64_t TEST_ALIGNMENT = 256;
+
+// Arena edge cases and a randomized run: many allocations of random sizes and alignments, each
+// filled with its own byte and checked afterwards for overlap.
+constexpr uint64_t TEST_ARENA_PAGE_ALIGNMENT = 4096;
+constexpr uint64_t TEST_ARENA_IMPOSSIBLE_SIZE = 1ull << 62;
+constexpr uint32_t TEST_ARENA_EXTRA_TAGS = 70;
+constexpr uint64_t TEST_ARENA_RANDOM_SIZE = 1ull << 20;
+constexpr uint32_t TEST_ARENA_RANDOM_ROUNDS = 20;
+constexpr uint32_t TEST_ARENA_RANDOM_BLOCKS = 400;
+constexpr uint32_t TEST_ARENA_MAX_BLOCK = 4096;
+constexpr uint32_t TEST_ARENA_MAX_ALIGNMENT_SHIFT = 12;
+constexpr uint64_t TEST_RANDOM_SEED = 0x9e3779b97f4a7c15ull;
+
+// Resource tests write their files here (obj/ is not in git). Packs, PPM textures and WAV sounds
+// are built in memory, valid and broken, and loaded through the real resource manager.
+#define TEST_RESOURCE_FOLDER "obj/test-resources"
+constexpr const char* TEST_PACK_PATH = TEST_RESOURCE_FOLDER "/test.pak";
+constexpr const char* TEST_PPM_PATH = TEST_RESOURCE_FOLDER "/test.ppm";
+constexpr const char* TEST_BAD_PPM_PATH = TEST_RESOURCE_FOLDER "/bad.ppm";
+constexpr const char* TEST_MISSING_PACK = TEST_RESOURCE_FOLDER "/missing.pak";
+constexpr uint64_t TEST_RESOURCE_ARENA_SIZE = 1ull << 20;
+constexpr uint64_t TEST_FILE_CAPACITY = 4096;
+constexpr const char* TEST_PACK_TEXTURE = "t.ppm";
+constexpr const char* TEST_PACK_SOUND = "a.wav";
+constexpr const char* TEST_TWO_PIXEL_PPM = "P3\n# a comment\n2 1\n15\n15 0 0  0 15 0\n";
+constexpr uint64_t TEST_HUGE_DATA_SIZE = 0xfffffffffffffff0ull;
+constexpr uint32_t TEST_PACK_HEADER_SIZE = 12;
+constexpr uint32_t TEST_PACK_ENTRY_SIZE_OFFSET = 8;
+constexpr uint32_t TEST_LONG_PATH_LENGTH = 200;
+constexpr float TEST_PPM_RECT_SIZE = 16.0f;
+constexpr int32_t TEST_PPM_LEFT_PIXEL = 4;
+constexpr int32_t TEST_PPM_RIGHT_PIXEL = 12;
+
+// WAV files: a 44-byte header (RIFF, a 16-byte fmt chunk, the data chunk header) then samples.
+constexpr uint32_t TEST_WAV_HEADER_SIZE = 44;
+constexpr uint32_t TEST_WAV_RATE = 22050;
+constexpr uint32_t TEST_WAV_SAMPLE_BYTES = 64;
+constexpr uint32_t TEST_WAV_CHANNELS_OFFSET = 22;
+constexpr uint32_t TEST_WAV_RATE_OFFSET = 24;
+constexpr uint32_t TEST_WAV_BITS_OFFSET = 34;
+constexpr uint32_t TEST_WAV_FORMAT_OFFSET = 20;
+constexpr uint32_t TEST_WAV_DATA_SIZE_OFFSET = 40;
+constexpr uint16_t TEST_WAV_EXTENSIBLE = 0xfffe;
+
+// Random damage to valid files: the parsers must refuse or accept, never crash, and a failed
+// pack must give its memory back.
+constexpr uint32_t TEST_FUZZ_ROUNDS = 600;
+constexpr uint32_t TEST_FUZZ_MAX_DAMAGE = 6;
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -229,6 +279,21 @@ static RendererTextureHandle test_create_texture(RendererState* renderer);
 static void test_texture_lifetime(TestRun* run, RendererState* renderer);
 static void test_font_measure(TestRun* run);
 static void test_arena(TestRun* run);
+static void test_arena_edges(TestRun* run);
+static void test_arena_random(TestRun* run);
+static void test_resource_packs(TestRun* run, RendererState* renderer);
+static void test_ppm_textures(TestRun* run, RendererState* renderer);
+static void test_wav_parsing(TestRun* run);
+static void test_fuzz_parsers(TestRun* run, RendererState* renderer);
+static bool test_write_file(const char* path, const void* data, uint64_t size);
+static uint32_t test_pack_begin(uint8_t* pack, uint32_t entry_count);
+static uint32_t test_pack_add(uint8_t* pack, uint32_t size, ResourceType type, const char* path,
+                              const void* data, uint64_t data_size);
+static uint32_t test_make_wav(uint8_t* wav, uint16_t channels, uint16_t bits, uint32_t data_bytes);
+static bool test_load_pack(ResourceManager* manager, Arena* arena, RendererState* renderer,
+                           const uint8_t* pack, uint32_t size);
+static bool test_ppm_fails_cleanly(ResourceManager* manager, const char* text);
+static uint64_t test_random(uint64_t* state);
 static void test_game_updates(TestRun* run);
 static void test_window_dpi(TestRun* run, const PlatformState& platform);
 static void test_window_focus(TestRun* run, PlatformState* platform);
@@ -342,6 +407,12 @@ int main()
     test_gamma_correct(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
+    test_arena_edges(&run);
+    test_arena_random(&run);
+    test_resource_packs(&run, &renderer);
+    test_ppm_textures(&run, &renderer);
+    test_wav_parsing(&run);
+    test_fuzz_parsers(&run, &renderer);
     test_game_updates(&run);
     test_window_dpi(&run, platform);
     test_window_focus(&run, &platform);
@@ -462,8 +533,512 @@ static void test_arena(TestRun* run)
     arena_shutdown(&arena);
 }
 
-// Loads compiled shader bytecode from path and creates the shader. Returns handle 0 if the file
-// is missing or the renderer refuses it.
+// Sizes and alignments at the limits, failed allocations changing nothing, zeroing after reset,
+// tag records, and an arena that couldn't be created or was shut down.
+static void test_arena_edges(TestRun* run)
+{
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_ARENA_SIZE, "edges"))
+    {
+        test_check(run, false, "an arena for the edge tests can be created");
+        return;
+    }
+
+    log_info("The next 5 errors are expected: the test asks the arena for impossible blocks");
+    test_check(run, arena_alloc(&arena, UINT64_MAX, 1, "edges") == nullptr,
+               "a size of UINT64_MAX fails instead of wrapping");
+    test_check(run, arena_alloc(&arena, UINT64_MAX - 8, TEST_ALIGNMENT, "edges") == nullptr,
+               "a size that wraps once aligned fails");
+    test_check(run, arena_alloc(&arena, 1, 0, "edges") == nullptr, "alignment 0 is refused");
+    test_check(run, arena_alloc(&arena, 1, 3, "edges") == nullptr,
+               "an alignment that is not a power of two is refused");
+    test_check(run, arena_alloc(&arena, 1, 1ull << 63, "edges") == nullptr,
+               "an alignment past the address space fails");
+    test_check(run, arena.used == 0 && arena.tag_count == 0, "failed allocations change nothing");
+
+    uint8_t* empty = (uint8_t*)arena_alloc(&arena, 0, 1, "edges");
+    test_check(run, empty != nullptr && arena.used == 0,
+               "a size of 0 gives a pointer and no bytes");
+
+    uint8_t* page = (uint8_t*)arena_alloc(&arena, 1, TEST_ARENA_PAGE_ALIGNMENT, "edges");
+    test_check(run, page == nullptr || ((uintptr_t)page % TEST_ARENA_PAGE_ALIGNMENT) == 0,
+               "a page alignment is honored or refused");
+
+    arena_reset(&arena);
+    uint8_t* whole = (uint8_t*)arena_alloc(&arena, TEST_ARENA_SIZE, 1, "edges");
+    test_check(run, whole != nullptr && arena_get_remaining(arena) == 0,
+               "the whole arena can be taken in one block");
+    memset(whole, 0xab, TEST_ARENA_SIZE);
+    log_info("The next error is expected: the arena is full");
+    test_check(run, arena_alloc(&arena, 1, 1, "edges") == nullptr, "a full arena gives nothing");
+
+    arena_reset(&arena);
+    uint8_t* again = (uint8_t*)arena_alloc(&arena, TEST_ARENA_SIZE, 1, "edges");
+    bool zeroed = again != nullptr;
+    for (uint64_t index = 0; zeroed && index < TEST_ARENA_SIZE; ++index)
+    {
+        zeroed = again[index] == 0;
+    }
+    test_check(run, zeroed, "memory reused after a reset comes back zeroed");
+    test_check(run, arena.high_water_mark == TEST_ARENA_SIZE,
+               "the high-water mark keeps the most ever used");
+
+    arena_reset(&arena);
+    char first_tag[] = "same";
+    char second_tag[] = "same";
+    arena_alloc(&arena, 10, 1, first_tag);
+    arena_alloc(&arena, 20, 1, second_tag);
+    arena_alloc(&arena, 5, 1, nullptr);
+    test_check(run, arena.tag_count == 2 && arena.tag_stats[0].bytes == 30 &&
+                    arena.tag_stats[0].count == 2,
+               "allocations with equal tag text add up under one tag");
+    test_check(run, strcmp(arena.tag_stats[1].tag, "untagged") == 0,
+               "a missing tag is recorded as untagged");
+
+    const char* tags[TEST_ARENA_EXTRA_TAGS];
+    char tag_text[TEST_ARENA_EXTRA_TAGS][8];
+    for (uint32_t index = 0; index < TEST_ARENA_EXTRA_TAGS; ++index)
+    {
+        snprintf(tag_text[index], sizeof(tag_text[index]), "t%u", index);
+        tags[index] = tag_text[index];
+        arena_alloc(&arena, 1, 1, tags[index]);
+    }
+    test_check(run, arena.tag_count == ARENA_MAX_TAGS, "tags past the limit are not recorded");
+    arena_shutdown(&arena);
+
+    test_check(run, arena.base == nullptr && arena.capacity == 0, "shutdown clears the arena");
+    arena_shutdown(&arena);
+    test_check(run, true, "shutting down twice is harmless");
+    log_info("The next 2 errors are expected: the arena is shut down, then too big to create");
+    test_check(run, arena_alloc(&arena, 1, 1, "edges") == nullptr,
+               "a shut-down arena gives nothing");
+
+    Arena impossible = {};
+    bool created = arena_init(&impossible, TEST_ARENA_IMPOSSIBLE_SIZE, "impossible");
+    test_check(run, !created && impossible.capacity == 0 &&
+                    arena_alloc(&impossible, 1, 1, "edges") == nullptr,
+               "an arena that couldn't be created can't be allocated from");
+}
+
+// Many random blocks per round, each filled with its own byte; afterwards every block must still
+// hold only its byte (no overlap), be aligned and lie inside the arena.
+static void test_arena_random(TestRun* run)
+{
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_ARENA_RANDOM_SIZE, "random"))
+    {
+        test_check(run, false, "an arena for the random test can be created");
+        return;
+    }
+
+    uint64_t state = TEST_RANDOM_SEED;
+    uint8_t* blocks[TEST_ARENA_RANDOM_BLOCKS];
+    uint32_t sizes[TEST_ARENA_RANDOM_BLOCKS];
+    bool all_good = true;
+    for (uint32_t round = 0; round < TEST_ARENA_RANDOM_ROUNDS; ++round)
+    {
+        arena_reset(&arena);
+        for (uint32_t index = 0; index < TEST_ARENA_RANDOM_BLOCKS; ++index)
+        {
+            sizes[index] = (uint32_t)(test_random(&state) % TEST_ARENA_MAX_BLOCK);
+            uint64_t alignment = 1ull << (test_random(&state) % TEST_ARENA_MAX_ALIGNMENT_SHIFT);
+            blocks[index] = (uint8_t*)arena_alloc(&arena, sizes[index], alignment, "random");
+            bool inside = blocks[index] != nullptr && blocks[index] >= arena.base &&
+                          blocks[index] + sizes[index] <= arena.base + arena.capacity;
+            all_good = all_good && inside && ((uintptr_t)blocks[index] % alignment) == 0;
+            if (blocks[index])
+            {
+                memset(blocks[index], (int)(index & 0xff), sizes[index]);
+            }
+        }
+
+        for (uint32_t index = 0; index < TEST_ARENA_RANDOM_BLOCKS && all_good; ++index)
+        {
+            for (uint32_t byte = 0; byte < sizes[index]; ++byte)
+            {
+                all_good = all_good && blocks[index][byte] == (uint8_t)(index & 0xff);
+            }
+        }
+    }
+
+    test_check(run, all_good, "random blocks are aligned, inside the arena and never overlap");
+    test_check(run, arena.tag_count == 1 && arena.tag_stats[0].count == TEST_ARENA_RANDOM_BLOCKS,
+               "the tag counts each block of the last round");
+    arena_shutdown(&arena);
+}
+
+// xorshift64*: a fixed seed gives the same "random" numbers every run.
+static uint64_t test_random(uint64_t* state)
+{
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    return *state * 0x2545f4914f6cdd1dull;
+}
+
+// Packs: a good one loads and is found; broken ones (sizes past the file, truncated, too many
+// entries, bad paths, wrong magic) are refused and give back every byte they took.
+static void test_resource_packs(TestRun* run, RendererState* renderer)
+{
+    CreateDirectoryW(L"" TEST_RESOURCE_FOLDER, nullptr);
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_RESOURCE_ARENA_SIZE, "resources"))
+    {
+        test_check(run, false, "an arena for the resource tests can be created");
+        return;
+    }
+
+    static ResourceManager manager = {};
+    uint8_t wav[TEST_FILE_CAPACITY];
+    uint32_t wav_size = test_make_wav(wav, 1, 16, TEST_WAV_SAMPLE_BYTES);
+    uint8_t pack[TEST_FILE_CAPACITY];
+    uint32_t size = test_pack_begin(pack, 2);
+    size = test_pack_add(pack, size, ResourceType::TEXTURE, TEST_PACK_TEXTURE, TEST_TWO_PIXEL_PPM,
+                         strlen(TEST_TWO_PIXEL_PPM));
+    size = test_pack_add(pack, size, ResourceType::AUDIO, TEST_PACK_SOUND, wav, wav_size);
+
+    bool loaded = test_load_pack(&manager, &arena, renderer, pack, size);
+    test_check(run, loaded && manager.entry_count == 2, "a good pack loads every entry");
+    uint64_t used = arena.used;
+    RendererTextureHandle texture = resource_manager_load_texture(&manager, TEST_PACK_TEXTURE);
+    test_check(run, texture.value != 0 && arena.used == used,
+               "a packed texture loads and its decoded pixels don't stay in the arena");
+    test_check(run, resource_manager_load_texture(&manager, TEST_PACK_TEXTURE).value ==
+                    texture.value,
+               "loading a texture twice gives the same one");
+    const uint8_t* sound = nullptr;
+    uint64_t sound_size = 0;
+    test_check(run, resource_manager_load_audio(&manager, TEST_PACK_SOUND, &sound, &sound_size) &&
+                    sound_size == wav_size && memcmp(sound, wav, wav_size) == 0,
+               "a packed sound comes back byte for byte");
+    renderer_destroy_texture(renderer, texture);
+
+    log_info("The next errors and warnings are expected: the tests load broken packs");
+    uint8_t broken[TEST_FILE_CAPACITY];
+    memcpy(broken, pack, size);
+    memcpy(broken + TEST_PACK_HEADER_SIZE + TEST_PACK_ENTRY_SIZE_OFFSET, &TEST_HUGE_DATA_SIZE,
+           sizeof(TEST_HUGE_DATA_SIZE));
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size) && arena.used == 0,
+               "an entry claiming more bytes than the file has is refused and takes nothing");
+
+    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, size - 10) &&
+                    arena.used == 0 && manager.entry_count == 0,
+               "a truncated pack is refused and gives back what its first entries took");
+
+    memcpy(broken, pack, size);
+    uint32_t too_many = PAK_MAX_ENTRIES + 1;
+    memcpy(broken + 8, &too_many, sizeof(too_many));
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+               "a pack with too many entries is refused");
+
+    memcpy(broken, pack, size);
+    uint32_t bad_length = 0;
+    memcpy(broken + TEST_PACK_HEADER_SIZE + 4, &bad_length, sizeof(bad_length));
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+               "a pack entry with an empty path is refused");
+    bad_length = PAK_MAX_PATH_LENGTH;
+    memcpy(broken + TEST_PACK_HEADER_SIZE + 4, &bad_length, sizeof(bad_length));
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+               "a pack entry with too long a path is refused");
+
+    memcpy(broken, pack, size);
+    broken[0] ^= 0xff;
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+               "a file that isn't a pack is refused");
+    memcpy(broken, pack, size);
+    broken[4] += 1;
+    test_check(run, !test_load_pack(&manager, &arena, renderer, broken, size),
+               "a pack of another version is refused");
+    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 5),
+               "a pack too short for its header is refused");
+    test_check(run, !test_load_pack(&manager, &arena, renderer, pack, 0),
+               "an empty pack is refused");
+    test_check(run, arena.used == 0, "no broken pack kept any memory");
+    arena_shutdown(&arena);
+}
+
+// PPM textures from loose files: comments and any maxval are read; broken or oversized ones fail
+// without keeping memory; a path too long to cache is refused before loading.
+static void test_ppm_textures(TestRun* run, RendererState* renderer)
+{
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_RESOURCE_ARENA_SIZE, "ppm"))
+    {
+        test_check(run, false, "an arena for the PPM tests can be created");
+        return;
+    }
+
+    static ResourceManager manager = {};
+    resource_manager_init(&manager, &arena, renderer, TEST_MISSING_PACK);
+    test_write_file(TEST_PPM_PATH, TEST_TWO_PIXEL_PPM, strlen(TEST_TWO_PIXEL_PPM));
+    RendererTextureHandle texture = resource_manager_load_texture(&manager, TEST_PPM_PATH);
+    test_check(run, texture.value != 0 && arena.used == 0,
+               "a loose PPM loads and keeps nothing in the arena");
+
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    RendererRect rect = { 0.0f, 0.0f, TEST_PPM_RECT_SIZE, TEST_PPM_RECT_SIZE / 2.0f };
+    renderer_draw_texture(renderer, texture, rect);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_pixel_is(pixels.data(), TEST_PPM_LEFT_PIXEL, 1,
+                                              TestColor{ CHANNEL_MAX, 0, 0 }) &&
+                    test_pixel_is(pixels.data(), TEST_PPM_RIGHT_PIXEL, 1,
+                                  TestColor{ 0, CHANNEL_MAX, 0 }),
+               "a PPM with maxval 15 and a comment decodes to full red and green");
+    renderer_destroy_texture(renderer, texture);
+
+    log_info("The next errors are expected: the tests load broken PPM files");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P6 1 1 255 abc"), "binary PPM is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 0 1 255"), "a width of 0 is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 20000 1 255 0 0 0"),
+               "a texture past 16384 pixels is refused before allocating");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 99999999999 1 255 0 0 0"),
+               "a number too big to hold is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 1 1 70000 0 0 0"),
+               "a maxval past 65535 is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 1 1 255 300 0 0"),
+               "a value past maxval is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 2 2 255 1 2 3 4 5 6"),
+               "too few pixels is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 1 1 255 1 2 x"),
+               "a pixel that isn't a number is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P3 # only a comment"),
+               "a header cut off by a comment is refused");
+    test_check(run, test_ppm_fails_cleanly(&manager, "P"), "a one-byte file is refused");
+
+    char long_path[TEST_LONG_PATH_LENGTH + 1];
+    memset(long_path, 'a', TEST_LONG_PATH_LENGTH);
+    long_path[TEST_LONG_PATH_LENGTH] = 0;
+    test_check(run, resource_manager_load_texture(&manager, long_path).value == 0 &&
+                    manager.texture_count == 1,
+               "a path too long to cache is refused");
+    test_check(run, resource_manager_load_texture(&manager, TEST_MISSING_PACK).value == 0 &&
+                    arena.used == 0,
+               "a missing file fails and keeps nothing");
+    arena_shutdown(&arena);
+}
+
+// WAV headers: the formats XAudio2 plays are accepted; the rest, and broken chunk walks, are
+// refused and leave the sound empty.
+static void test_wav_parsing(TestRun* run)
+{
+    uint8_t wav[TEST_FILE_CAPACITY];
+    AudioSound sound = {};
+    uint32_t size = test_make_wav(wav, 2, 16, TEST_WAV_SAMPLE_BYTES);
+    test_check(run, audio_load_wav(&sound, wav, size) && sound.channels == 2 &&
+                    sound.bits_per_sample == 16 && sound.samples_per_second == TEST_WAV_RATE &&
+                    sound.sample_data == wav + TEST_WAV_HEADER_SIZE &&
+                    sound.sample_data_size == TEST_WAV_SAMPLE_BYTES,
+               "a 16-bit stereo WAV is read");
+    size = test_make_wav(wav, 1, 24, 3 * 8);
+    test_check(run, audio_load_wav(&sound, wav, size), "a 24-bit mono WAV is read");
+
+    log_info("The next errors are expected: the tests read broken WAV files");
+    size = test_make_wav(wav, 1, 12, TEST_WAV_SAMPLE_BYTES);
+    test_check(run, !audio_load_wav(&sound, wav, size) && sound.sample_data == nullptr,
+               "12-bit samples are refused and the sound is left empty");
+    size = test_make_wav(wav, 0, 16, TEST_WAV_SAMPLE_BYTES);
+    test_check(run, !audio_load_wav(&sound, wav, size), "0 channels are refused");
+    size = test_make_wav(wav, 1, 16, TEST_WAV_SAMPLE_BYTES);
+    memset(wav + TEST_WAV_RATE_OFFSET, 0, 4);
+    test_check(run, !audio_load_wav(&sound, wav, size), "a rate of 0 is refused");
+    size = test_make_wav(wav, 2, 16, TEST_WAV_SAMPLE_BYTES + 2);
+    test_check(run, !audio_load_wav(&sound, wav, size),
+               "data that isn't whole sample frames is refused");
+    size = test_make_wav(wav, 1, 16, 0);
+    test_check(run, !audio_load_wav(&sound, wav, size), "a WAV with no samples is refused");
+    size = test_make_wav(wav, 1, 16, TEST_WAV_SAMPLE_BYTES);
+    wav[TEST_WAV_FORMAT_OFFSET] = (uint8_t)(TEST_WAV_EXTENSIBLE & 0xff);
+    wav[TEST_WAV_FORMAT_OFFSET + 1] = (uint8_t)(TEST_WAV_EXTENSIBLE >> 8);
+    test_check(run, !audio_load_wav(&sound, wav, size), "a non-PCM format is refused");
+    size = test_make_wav(wav, 1, 16, TEST_WAV_SAMPLE_BYTES);
+    uint32_t past_end = TEST_WAV_SAMPLE_BYTES + 1000;
+    memcpy(wav + TEST_WAV_DATA_SIZE_OFFSET, &past_end, sizeof(past_end));
+    test_check(run, !audio_load_wav(&sound, wav, size),
+               "a chunk running past the end is refused");
+    size = test_make_wav(wav, 1, 16, TEST_WAV_SAMPLE_BYTES);
+    test_check(run, !audio_load_wav(&sound, wav, TEST_WAV_HEADER_SIZE - 1),
+               "a file shorter than a WAV header is refused");
+    memcpy(wav + 12, "junk", 4);
+    test_check(run, !audio_load_wav(&sound, wav, size), "a WAV without a format chunk is refused");
+}
+
+// Random damage to a good pack, PPM and WAV: flipped bytes, extreme numbers, cut-off ends. Nothing
+// may crash (run under AddressSanitizer for memory errors), and a refused pack keeps no memory.
+static void test_fuzz_parsers(TestRun* run, RendererState* renderer)
+{
+    Arena arena = {};
+    if (!arena_init(&arena, TEST_RESOURCE_ARENA_SIZE, "fuzz"))
+    {
+        test_check(run, false, "an arena for the fuzz test can be created");
+        return;
+    }
+
+    static ResourceManager manager = {};
+    uint8_t wav[TEST_FILE_CAPACITY];
+    uint32_t wav_size = test_make_wav(wav, 2, 16, TEST_WAV_SAMPLE_BYTES);
+    uint8_t pack[TEST_FILE_CAPACITY];
+    uint32_t pack_size = test_pack_begin(pack, 2);
+    pack_size = test_pack_add(pack, pack_size, ResourceType::TEXTURE, TEST_PACK_TEXTURE,
+                              TEST_TWO_PIXEL_PPM, strlen(TEST_TWO_PIXEL_PPM));
+    pack_size = test_pack_add(pack, pack_size, ResourceType::AUDIO, TEST_PACK_SOUND, wav,
+                              wav_size);
+
+    log_info("Logging is off during the fuzz test: it makes thousands of expected errors");
+    log_set_quiet(true);
+    uint64_t state = TEST_RANDOM_SEED;
+    uint8_t damaged[TEST_FILE_CAPACITY];
+    bool memory_kept_tidy = true;
+    uint32_t packs_loaded = 0;
+    uint32_t sounds_read = 0;
+    for (uint32_t round = 0; round < TEST_FUZZ_ROUNDS; ++round)
+    {
+        const uint8_t* original = round % 3 == 0 ? pack
+                                  : round % 3 == 1 ? wav
+                                                   : (const uint8_t*)TEST_TWO_PIXEL_PPM;
+        uint32_t size = round % 3 == 0 ? pack_size
+                        : round % 3 == 1 ? wav_size
+                                         : (uint32_t)strlen(TEST_TWO_PIXEL_PPM);
+        memcpy(damaged, original, size);
+        uint32_t damage = 1 + (uint32_t)(test_random(&state) % TEST_FUZZ_MAX_DAMAGE);
+        for (uint32_t hit = 0; hit < damage; ++hit)
+        {
+            uint32_t at = (uint32_t)(test_random(&state) % size);
+            uint32_t kind = (uint32_t)(test_random(&state) % 4);
+            if (kind == 0)
+            {
+                damaged[at] = (uint8_t)test_random(&state);
+            }
+            else if (kind == 1 && at + 4 <= size)
+            {
+                memset(damaged + at, 0xff, 4);
+            }
+            else if (kind == 2)
+            {
+                damaged[at] = (uint8_t)('0' + test_random(&state) % 10);
+            }
+            else
+            {
+                size = at + 1;
+            }
+        }
+
+        if (round % 3 == 0)
+        {
+            arena_reset(&arena);
+            bool loaded = test_load_pack(&manager, &arena, renderer, damaged, size);
+            packs_loaded += loaded ? 1 : 0;
+            memory_kept_tidy = memory_kept_tidy && (loaded || arena.used == 0) &&
+                               arena.used <= size;
+        }
+        else if (round % 3 == 1)
+        {
+            AudioSound sound = {};
+            sounds_read += audio_load_wav(&sound, damaged, size) ? 1 : 0;
+            bool inside = !sound.sample_data ||
+                          (sound.sample_data >= damaged &&
+                           sound.sample_data + sound.sample_data_size <= damaged + size);
+            memory_kept_tidy = memory_kept_tidy && inside;
+        }
+        else
+        {
+            arena_reset(&arena);
+            resource_manager_init(&manager, &arena, renderer, TEST_MISSING_PACK);
+            test_write_file(TEST_PPM_PATH, damaged, size);
+            RendererTextureHandle texture = resource_manager_load_texture(&manager,
+                                                                          TEST_PPM_PATH);
+            renderer_destroy_texture(renderer, texture);
+            memory_kept_tidy = memory_kept_tidy && arena.used == 0;
+        }
+    }
+    log_set_quiet(false);
+
+    log_info("Fuzzed %u files: %u damaged packs and %u damaged sounds still read",
+             TEST_FUZZ_ROUNDS, packs_loaded, sounds_read);
+    test_check(run, memory_kept_tidy,
+               "damaged files never crash, refused packs keep no memory, sounds stay inside");
+    arena_shutdown(&arena);
+}
+
+static bool test_write_file(const char* path, const void* data, uint64_t size)
+{
+    FILE* file = file_open(path, "wb");
+    if (!file)
+    {
+        return false;
+    }
+
+    bool written = size == 0 || fwrite(data, 1, (size_t)size, file) == size;
+    return fclose(file) == 0 && written;
+}
+
+// Writes a pack header for entry_count entries; returns its size.
+static uint32_t test_pack_begin(uint8_t* pack, uint32_t entry_count)
+{
+    memcpy(pack, &PAK_MAGIC, 4);
+    memcpy(pack + 4, &PAK_VERSION, 4);
+    memcpy(pack + 8, &entry_count, 4);
+    return TEST_PACK_HEADER_SIZE;
+}
+
+// Appends an entry the way pack_resources writes it; returns the new size.
+static uint32_t test_pack_add(uint8_t* pack, uint32_t size, ResourceType type, const char* path,
+                              const void* data, uint64_t data_size)
+{
+    uint32_t type_value = (uint32_t)type;
+    uint32_t path_length = (uint32_t)strlen(path);
+    memcpy(pack + size, &type_value, 4);
+    memcpy(pack + size + 4, &path_length, 4);
+    memcpy(pack + size + 8, &data_size, 8);
+    memcpy(pack + size + 16, path, path_length);
+    memcpy(pack + size + 16 + path_length, data, (size_t)data_size);
+    return size + 16 + path_length + (uint32_t)data_size;
+}
+
+// Writes a PCM WAV with the given format and data_bytes of silence; returns its size.
+static uint32_t test_make_wav(uint8_t* wav, uint16_t channels, uint16_t bits, uint32_t data_bytes)
+{
+    uint32_t riff_size = TEST_WAV_HEADER_SIZE - 8 + data_bytes;
+    uint32_t fmt_size = 16;
+    uint16_t pcm = 1;
+    uint16_t block_align = (uint16_t)(channels * bits / 8);
+    uint32_t byte_rate = TEST_WAV_RATE * block_align;
+    memcpy(wav, "RIFF", 4);
+    memcpy(wav + 4, &riff_size, 4);
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    memcpy(wav + 16, &fmt_size, 4);
+    memcpy(wav + TEST_WAV_FORMAT_OFFSET, &pcm, 2);
+    memcpy(wav + TEST_WAV_CHANNELS_OFFSET, &channels, 2);
+    memcpy(wav + TEST_WAV_RATE_OFFSET, &TEST_WAV_RATE, 4);
+    memcpy(wav + 28, &byte_rate, 4);
+    memcpy(wav + 32, &block_align, 2);
+    memcpy(wav + TEST_WAV_BITS_OFFSET, &bits, 2);
+    memcpy(wav + 36, "data", 4);
+    memcpy(wav + TEST_WAV_DATA_SIZE_OFFSET, &data_bytes, 4);
+    memset(wav + TEST_WAV_HEADER_SIZE, 0, data_bytes);
+    return TEST_WAV_HEADER_SIZE + data_bytes;
+}
+
+// Writes the pack bytes to a file and starts a resource manager on it, with the arena emptied
+// first; returns whether it loaded.
+static bool test_load_pack(ResourceManager* manager, Arena* arena, RendererState* renderer,
+                           const uint8_t* pack, uint32_t size)
+{
+    arena_reset(arena);
+    test_write_file(TEST_PACK_PATH, pack, size);
+    resource_manager_init(manager, arena, renderer, TEST_PACK_PATH);
+    return manager->packed_mode;
+}
+
+// Writes text as the test PPM and loads it; returns whether it failed and left the arena alone.
+static bool test_ppm_fails_cleanly(ResourceManager* manager, const char* text)
+{
+    uint64_t used = manager->arena->used;
+    test_write_file(TEST_BAD_PPM_PATH, text, strlen(text));
+    RendererTextureHandle texture = resource_manager_load_texture(manager, TEST_BAD_PPM_PATH);
+    return texture.value == 0 && manager->arena->used == used;
+}
+
 // The per-frame update moves frame time only; the fixed update moves physics only, one whole
 // step at a time, and keeps the previous step for blending.
 static void test_game_updates(TestRun* run)
@@ -1046,6 +1621,8 @@ static bool test_dpi_changed(HWND window, UINT dpi, int32_t x, int32_t y, SIZE s
            now.right == suggested.right && now.bottom == suggested.bottom;
 }
 
+// Loads compiled shader bytecode from path and creates the shader. Returns handle 0 if the file
+// is missing or the renderer refuses it.
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path)
 {
     std::array<uint8_t, SHADER_FILE_MAX> bytecode = {};

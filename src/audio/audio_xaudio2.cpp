@@ -21,6 +21,12 @@ constexpr uint64_t WAV_FMT_BITS_PER_SAMPLE_OFFSET = 14;
 constexpr uint32_t BITS_PER_BYTE = 8;
 constexpr size_t WAV_CHUNK_ID_SIZE = 4;
 
+// The PCM formats played: 8, 16, 24 or 32 bits, in the channel counts and rates XAudio2 takes.
+constexpr uint16_t WAV_BITS_8 = 8;
+constexpr uint16_t WAV_BITS_16 = 16;
+constexpr uint16_t WAV_BITS_24 = 24;
+constexpr uint16_t WAV_BITS_32 = 32;
+
 static AudioVoice* audio_choose_voice(AudioManager* audio);
 static bool audio_create_voice(AudioManager* audio, AudioVoice* slot, const AudioSound& sound);
 static uint16_t audio_read_u16(const uint8_t* data);
@@ -28,6 +34,7 @@ static uint32_t audio_read_u32(const uint8_t* data);
 static void audio_read_format(AudioSound* sound,
                               const uint8_t* format_chunk,
                               uint16_t* audio_format);
+static bool audio_check_format(const AudioSound& sound);
 
 bool audio_init(AudioManager* audio)
 {
@@ -124,6 +131,7 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
         if (cursor + chunk_size > wav_data_size)
         {
             log_error("WAV chunk runs past the end of the file");
+            *sound = {};
             return false;
         }
 
@@ -132,6 +140,7 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
             if (chunk_size < WAV_FMT_MIN_SIZE)
             {
                 log_error("WAV format chunk is too small");
+                *sound = {};
                 return false;
             }
 
@@ -152,6 +161,13 @@ bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_dat
     if (!found_format || !found_data || audio_format != WAVE_FORMAT_PCM)
     {
         log_error("Only PCM WAV audio is supported");
+        *sound = {};
+        return false;
+    }
+
+    if (!audio_check_format(*sound))
+    {
+        *sound = {};
         return false;
     }
 
@@ -313,4 +329,35 @@ static void audio_read_format(AudioSound* sound,
     sound->channels = audio_read_u16(format_chunk + WAV_FMT_CHANNELS_OFFSET);
     sound->samples_per_second = audio_read_u32(format_chunk + WAV_FMT_SAMPLE_RATE_OFFSET);
     sound->bits_per_sample = audio_read_u16(format_chunk + WAV_FMT_BITS_PER_SAMPLE_OFFSET);
+}
+
+// Returns whether XAudio2 can play sound's format and its data holds whole sample frames; logs why
+// not.
+static bool audio_check_format(const AudioSound& sound)
+{
+    bool bits_supported = sound.bits_per_sample == WAV_BITS_8 ||
+                          sound.bits_per_sample == WAV_BITS_16 ||
+                          sound.bits_per_sample == WAV_BITS_24 ||
+                          sound.bits_per_sample == WAV_BITS_32;
+    bool channels_supported = sound.channels >= 1 &&
+                              sound.channels <= XAUDIO2_MAX_AUDIO_CHANNELS;
+    bool rate_supported = sound.samples_per_second >= XAUDIO2_MIN_SAMPLE_RATE &&
+                          sound.samples_per_second <= XAUDIO2_MAX_SAMPLE_RATE;
+    if (!bits_supported || !channels_supported || !rate_supported)
+    {
+        log_error("WAV format not supported: %u channels, %u Hz, %u bits",
+                  (uint32_t)sound.channels, sound.samples_per_second,
+                  (uint32_t)sound.bits_per_sample);
+        return false;
+    }
+
+    uint32_t frame_bytes = (uint32_t)sound.channels * sound.bits_per_sample / BITS_PER_BYTE;
+    if (sound.sample_data_size == 0 || sound.sample_data_size % frame_bytes != 0)
+    {
+        log_error("WAV data is %u bytes, not a whole number of %u-byte frames",
+                  sound.sample_data_size, frame_bytes);
+        return false;
+    }
+
+    return true;
 }

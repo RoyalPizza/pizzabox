@@ -9,13 +9,17 @@
 constexpr int FILE_MAX_WIDE_PATH = 1024;
 constexpr int FILE_MAX_WIDE_MODE = 8;
 
+#ifdef _WIN32
+static bool file_widen(const char* path, wchar_t* wide_path);
+#endif
+
 FILE* file_open(const char* path, const char* mode)
 {
 #ifdef _WIN32
     wchar_t wide_path[FILE_MAX_WIDE_PATH];
     wchar_t wide_mode[FILE_MAX_WIDE_MODE];
 
-    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide_path, FILE_MAX_WIDE_PATH) == 0)
+    if (!file_widen(path, wide_path))
     {
         return nullptr;
     }
@@ -36,3 +40,37 @@ FILE* file_open(const char* path, const char* mode)
     return fopen(path, mode);
 #endif
 }
+
+bool file_replace(const char* source, const char* target)
+{
+#ifdef _WIN32
+    wchar_t wide_source[FILE_MAX_WIDE_PATH];
+    wchar_t wide_target[FILE_MAX_WIDE_PATH];
+    if (!file_widen(source, wide_source) || !file_widen(target, wide_target))
+    {
+        return false;
+    }
+
+    return MoveFileExW(wide_source, wide_target, MOVEFILE_REPLACE_EXISTING) != FALSE;
+#else
+    return rename(source, target) == 0;
+#endif
+}
+
+bool file_remove(const char* path)
+{
+#ifdef _WIN32
+    wchar_t wide_path[FILE_MAX_WIDE_PATH];
+    return file_widen(path, wide_path) && DeleteFileW(wide_path) != FALSE;
+#else
+    return remove(path) == 0;
+#endif
+}
+
+#ifdef _WIN32
+// Converts a UTF-8 path to UTF-16 in a FILE_MAX_WIDE_PATH buffer. Returns false if it doesn't fit.
+static bool file_widen(const char* path, wchar_t* wide_path)
+{
+    return MultiByteToWideChar(CP_UTF8, 0, path, -1, wide_path, FILE_MAX_WIDE_PATH) != 0;
+}
+#endif

@@ -46,7 +46,8 @@ bool audio_init(AudioManager* audio);
 void audio_shutdown(AudioManager* audio);
 
 // Reads a PCM WAV file's format and points sound at its samples (the bytes are not copied).
-// Returns false and logs an error if the data isn't a PCM WAV.
+// Returns false, leaves sound empty and logs an error if the data isn't a PCM WAV XAudio2 can
+// play: 8, 16, 24 or 32 bits, 1 to 64 channels, 1000 to 200000 Hz, whole sample frames.
 bool audio_load_wav(AudioSound* sound, const uint8_t* wav_data, uint64_t wav_data_size);
 
 // Plays sound on a free voice. When every voice is busy, the oldest one-shot sound is cut off;

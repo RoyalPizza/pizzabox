@@ -12,10 +12,39 @@ constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr int32_t RGBA_CHANNEL_MAX = 255;
 constexpr uint64_t RGBA_PIXEL_ALIGNMENT = 4;
 
+// PPM limits: the format's own (maxval below 65536), Direct3D 11's largest texture, and a cap on
+// any number so parsing can't overflow.
+constexpr int32_t PPM_MAX_VALUE = 65535;
+constexpr int32_t PPM_MAX_SIZE = 16384;
+constexpr int32_t PPM_MAX_NUMBER = 1 << 24;
+constexpr int32_t DECIMAL_BASE = 10;
+
 static bool resource_read_exact(FILE* file, void* data, uint64_t size);
+static bool resource_get_file_size(FILE* file, uint64_t* size);
+// Returns the file's size and leaves it at the start. 64-bit: ftell is 32-bit on Windows.
+static bool resource_get_file_size(FILE* file, uint64_t* size)
+{
+    if (_fseeki64(file, 0, SEEK_END) != 0)
+    {
+        return false;
+    }
+
+    int64_t end = _ftelli64(file);
+    if (end < 0 || _fseeki64(file, 0, SEEK_SET) != 0)
+    {
+        return false;
+    }
+
+    *size = (uint64_t)end;
+    return true;
+}
+
 static bool resource_copy_path(char* target, uint64_t target_size, const char* source);
 static bool resource_load_pack(ResourceManager* manager, const char* pack_path);
-static bool resource_load_pack_entry(ResourceManager* manager, FILE* file, ResourceEntry* entry);
+static bool resource_load_pack_entry(ResourceManager* manager,
+                                     FILE* file,
+                                     uint64_t file_size,
+                                     ResourceEntry* entry);
 static ResourceEntry* resource_find_entry(ResourceManager* manager,
                                           const char* path,
                                           ResourceType type);
@@ -65,6 +94,18 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
         return {};
     }
 
+    // Checked first: a texture that can't be cached would be loaded again on every call.
+    ResourceTexture* texture = manager->textures + manager->texture_count;
+    if (!resource_copy_path(texture->path, sizeof(texture->path), path))
+    {
+        log_error("Texture path '%s' is too long (the limit is %u bytes)", path,
+                  PAK_MAX_PATH_LENGTH - 1);
+        return {};
+    }
+
+    // The file's bytes and the decoded pixels are only needed until the GPU has its copy: the
+    // arena goes back to here afterwards, whether the load worked or not.
+    uint64_t mark = arena_get_mark(*manager->arena);
     ResourceEntry loose_entry = {};
     ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::TEXTURE);
 
@@ -72,6 +113,7 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
     {
         if (!resource_load_loose_file(manager, path, ResourceType::TEXTURE, &loose_entry))
         {
+            arena_rewind(manager->arena, mark);
             return {};
         }
 
@@ -86,6 +128,7 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
                                      &width, &height, &rgba_pixels))
     {
         log_error("Failed to decode texture '%s'", path);
+        arena_rewind(manager->arena, mark);
         return {};
     }
 
@@ -96,17 +139,11 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
 
     RendererTextureHandle handle = renderer_create_texture(manager->renderer,
                                                            texture_description);
+    arena_rewind(manager->arena, mark);
     if (handle.value == 0)
     {
         log_error("Renderer could not create texture '%s'", path);
         return {};
-    }
-
-    ResourceTexture* texture = manager->textures + manager->texture_count;
-    if (!resource_copy_path(texture->path, sizeof(texture->path), path))
-    {
-        log_error("Texture path '%s' is too long to cache", path);
-        return handle;
     }
 
     texture->renderer_texture = handle;
@@ -119,6 +156,8 @@ RendererTextureHandle resource_manager_load_texture(ResourceManager* manager, co
 
 RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, const char* path)
 {
+    // The renderer copies the bytecode, so a loose file's bytes are dropped afterwards.
+    uint64_t mark = arena_get_mark(*manager->arena);
     ResourceEntry loose_entry = {};
     ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::SHADER);
 
@@ -126,13 +165,17 @@ RendererShaderHandle resource_manager_load_shader(ResourceManager* manager, cons
     {
         if (!resource_load_loose_file(manager, path, ResourceType::SHADER, &loose_entry))
         {
+            arena_rewind(manager->arena, mark);
             return {};
         }
 
         entry = &loose_entry;
     }
 
-    return renderer_create_shader(manager->renderer, path, entry->data, entry->data_size);
+    RendererShaderHandle shader = renderer_create_shader(manager->renderer, path, entry->data,
+                                                         entry->data_size);
+    arena_rewind(manager->arena, mark);
+    return shader;
 }
 
 bool resource_manager_load_audio(ResourceManager* manager,
@@ -140,6 +183,8 @@ bool resource_manager_load_audio(ResourceManager* manager,
                                  const uint8_t** data,
                                  uint64_t* data_size)
 {
+    // Audio bytes stay: the sound plays straight from them.
+    uint64_t mark = arena_get_mark(*manager->arena);
     ResourceEntry loose_entry = {};
     ResourceEntry* entry = resource_find_entry(manager, path, ResourceType::AUDIO);
 
@@ -147,6 +192,7 @@ bool resource_manager_load_audio(ResourceManager* manager,
     {
         if (!resource_load_loose_file(manager, path, ResourceType::AUDIO, &loose_entry))
         {
+            arena_rewind(manager->arena, mark);
             return false;
         }
 
@@ -183,6 +229,14 @@ static bool resource_load_pack(ResourceManager* manager, const char* pack_path)
         return false;
     }
 
+    uint64_t file_size = 0;
+    if (!resource_get_file_size(file, &file_size))
+    {
+        fclose(file);
+        log_error("Resource pack '%s' size could not be read", pack_path);
+        return false;
+    }
+
     uint32_t magic = 0;
     uint32_t version = 0;
     uint32_t entry_count = 0;
@@ -205,11 +259,18 @@ static bool resource_load_pack(ResourceManager* manager, const char* pack_path)
         return false;
     }
 
+    // A pack that fails halfway gives its memory back, so loose files can still load.
+    uint64_t mark = arena_get_mark(*manager->arena);
     for (uint32_t index = 0; index < entry_count; ++index)
     {
-        if (!resource_load_pack_entry(manager, file, manager->entries + index))
+        if (!resource_load_pack_entry(manager, file, file_size, manager->entries + index))
         {
             fclose(file);
+            arena_rewind(manager->arena, mark);
+            for (uint32_t cleared = 0; cleared <= index; ++cleared)
+            {
+                manager->entries[cleared] = {};
+            }
             log_error("Resource pack '%s' entry %u could not be read", pack_path, index);
             return false;
         }
@@ -222,7 +283,12 @@ static bool resource_load_pack(ResourceManager* manager, const char* pack_path)
     return true;
 }
 
-static bool resource_load_pack_entry(ResourceManager* manager, FILE* file, ResourceEntry* entry)
+// Reads one entry. Its sizes come from the file, so they are checked against what the file holds
+// before anything is allocated.
+static bool resource_load_pack_entry(ResourceManager* manager,
+                                     FILE* file,
+                                     uint64_t file_size,
+                                     ResourceEntry* entry)
 {
     uint32_t type = 0;
     uint32_t path_length = 0;
@@ -238,6 +304,12 @@ static bool resource_load_pack_entry(ResourceManager* manager, FILE* file, Resou
     }
 
     if (!resource_read_exact(file, entry->path, path_length))
+    {
+        return false;
+    }
+
+    int64_t position = _ftelli64(file);
+    if (position < 0 || data_size > file_size - (uint64_t)position)
     {
         return false;
     }
@@ -284,20 +356,15 @@ static bool resource_load_loose_file(ResourceManager* manager,
         return false;
     }
 
-    long file_size = -1;
-    if (fseek(file, 0, SEEK_END) == 0)
-    {
-        file_size = ftell(file);
-    }
-
-    if (file_size <= 0 || fseek(file, 0, SEEK_SET) != 0)
+    uint64_t file_size = 0;
+    if (!resource_get_file_size(file, &file_size) || file_size == 0)
     {
         fclose(file);
         log_error("Loose resource '%s' is empty or unreadable", path);
         return false;
     }
 
-    entry->data_size = (uint64_t)file_size;
+    entry->data_size = file_size;
     entry->data = (uint8_t*)arena_alloc(manager->arena, entry->data_size, RESOURCE_DATA_ALIGNMENT,
                                         "resource_loose_data");
 
@@ -368,8 +435,12 @@ static bool resource_read_ppm_number(const uint8_t* data,
     int32_t result = 0;
     while (*cursor < data_size && data[*cursor] >= '0' && data[*cursor] <= '9')
     {
-        result = result * 10 + (data[*cursor] - '0');
+        result = result * DECIMAL_BASE + (data[*cursor] - '0');
         *cursor += 1;
+        if (result > PPM_MAX_NUMBER)
+        {
+            return false;
+        }
     }
 
     *value = result;
@@ -401,6 +472,13 @@ static bool resource_decode_ppm_to_rgba(Arena* arena,
         return false;
     }
 
+    if (*width > PPM_MAX_SIZE || *height > PPM_MAX_SIZE || max_value > PPM_MAX_VALUE)
+    {
+        log_error("PPM is %dx%d with maxval %d; the limits are %dx%d and %d", *width, *height,
+                  max_value, PPM_MAX_SIZE, PPM_MAX_SIZE, PPM_MAX_VALUE);
+        return false;
+    }
+
     uint64_t pixel_count = (uint64_t)(*width) * (uint64_t)(*height);
     uint64_t pixel_bytes = pixel_count * RGBA_BYTES_PER_PIXEL;
     uint8_t* pixels = (uint8_t*)arena_alloc(arena, pixel_bytes, RGBA_PIXEL_ALIGNMENT,
@@ -420,7 +498,7 @@ static bool resource_decode_ppm_to_rgba(Arena* arena,
                           resource_read_ppm_number(data, data_size, &cursor, &green) &&
                           resource_read_ppm_number(data, data_size, &cursor, &blue);
 
-        if (!pixel_read)
+        if (!pixel_read || red > max_value || green > max_value || blue > max_value)
         {
             return false;
         }

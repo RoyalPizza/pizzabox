@@ -10,6 +10,9 @@ enum class LogLevel
     ERROR,
 };
 
+// Set by log_set_quiet; the log is one per program.
+static bool log_quiet;
+
 static void log_write(LogLevel level, const char* format, va_list args);
 static const char* log_level_name(LogLevel level);
 
@@ -37,6 +40,11 @@ void log_error(const char* format, ...)
     va_end(args);
 }
 
+void log_set_quiet(bool quiet)
+{
+    log_quiet = quiet;
+}
+
 void log_output(const char* format, ...)
 {
     va_list args;
@@ -49,6 +57,11 @@ void log_output(const char* format, ...)
 
 static void log_write(LogLevel level, const char* format, va_list args)
 {
+    if (log_quiet)
+    {
+        return;
+    }
+
     fprintf(stderr, "[%s] ", log_level_name(level));
     vfprintf(stderr, format, args);
     fprintf(stderr, "\n");

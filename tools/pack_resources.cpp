@@ -8,12 +8,14 @@
 
 constexpr int FIRST_RESOURCE_ARGUMENT = 2;
 constexpr uint64_t COPY_BUFFER_SIZE = 4096;
+constexpr uint32_t PACK_MAX_OUTPUT_PATH = 1024;
 
 static bool pack_write_exact(FILE* file, const void* data, uint64_t size);
 static bool pack_write_header(FILE* pack_file, uint32_t entry_count);
 static ResourceType pack_get_resource_type(const char* path);
 static bool pack_write_file(FILE* pack_file, const char* path);
 static bool pack_copy_bytes(FILE* pack_file, FILE* input, uint64_t size);
+static bool pack_write_all(const char* output_path, int argc, char** argv);
 
 int main(int argc, char** argv)
 {
@@ -30,18 +32,47 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    FILE* pack_file = file_open(argv[1], "wb");
-    if (!pack_file)
+    // Written beside the pack first, then moved over it: a failed run leaves the old pack whole.
+    char temporary_path[PACK_MAX_OUTPUT_PATH];
+    int written = snprintf(temporary_path, sizeof(temporary_path), "%s.tmp", argv[1]);
+    if (written <= 0 || written >= (int)sizeof(temporary_path))
     {
-        log_error("Failed to open output: %s", argv[1]);
+        log_error("Output path is too long: %s", argv[1]);
         return 1;
     }
 
+    if (!pack_write_all(temporary_path, argc, argv))
+    {
+        file_remove(temporary_path);
+        return 1;
+    }
+
+    if (!file_replace(temporary_path, argv[1]))
+    {
+        file_remove(temporary_path);
+        log_error("Failed to replace %s", argv[1]);
+        return 1;
+    }
+
+    return 0;
+}
+
+// Writes the header and every resource to output_path. Returns false and logs on failure.
+static bool pack_write_all(const char* output_path, int argc, char** argv)
+{
+    FILE* pack_file = file_open(output_path, "wb");
+    if (!pack_file)
+    {
+        log_error("Failed to open output: %s", output_path);
+        return false;
+    }
+
+    uint32_t entry_count = (uint32_t)(argc - FIRST_RESOURCE_ARGUMENT);
     if (!pack_write_header(pack_file, entry_count))
     {
         fclose(pack_file);
         log_error("Failed to write the pack header");
-        return 1;
+        return false;
     }
 
     for (int index = FIRST_RESOURCE_ARGUMENT; index < argc; ++index)
@@ -49,17 +80,17 @@ int main(int argc, char** argv)
         if (!pack_write_file(pack_file, argv[index]))
         {
             fclose(pack_file);
-            return 1;
+            return false;
         }
     }
 
     if (fclose(pack_file) != 0)
     {
-        log_error("Failed to finish writing %s", argv[1]);
-        return 1;
+        log_error("Failed to finish writing %s", output_path);
+        return false;
     }
 
-    return 0;
+    return true;
 }
 
 static bool pack_write_exact(FILE* file, const void* data, uint64_t size)
@@ -76,13 +107,14 @@ static bool pack_write_header(FILE* pack_file, uint32_t entry_count)
 
 static ResourceType pack_get_resource_type(const char* path)
 {
+    // Any case: X.WAV is audio too, or the engine would look for it as a texture.
     const char* extension = strrchr(path, '.');
-    if (extension && strcmp(extension, ".wav") == 0)
+    if (extension && _stricmp(extension, ".wav") == 0)
     {
         return ResourceType::AUDIO;
     }
 
-    if (extension && strcmp(extension, ".cso") == 0)
+    if (extension && _stricmp(extension, ".cso") == 0)
     {
         return ResourceType::SHADER;
     }
@@ -99,6 +131,13 @@ static bool pack_write_file(FILE* pack_file, const char* path)
         return false;
     }
 
+    // The engine finds resources by the exact path the game asks for, written with '/'.
+    if (strchr(path, '\\'))
+    {
+        log_error("Resource path uses '\\'; write it with '/': %s", path);
+        return false;
+    }
+
     FILE* input = file_open(path, "rb");
     if (!input)
     {
@@ -106,13 +145,14 @@ static bool pack_write_file(FILE* pack_file, const char* path)
         return false;
     }
 
-    long file_size = -1;
-    if (fseek(input, 0, SEEK_END) == 0)
+    // 64-bit: ftell is 32-bit on Windows.
+    int64_t file_size = -1;
+    if (_fseeki64(input, 0, SEEK_END) == 0)
     {
-        file_size = ftell(input);
+        file_size = _ftelli64(input);
     }
 
-    if (file_size <= 0 || fseek(input, 0, SEEK_SET) != 0)
+    if (file_size <= 0 || _fseeki64(input, 0, SEEK_SET) != 0)
     {
         fclose(input);
         log_error("Resource is empty or unreadable: %s", path);
