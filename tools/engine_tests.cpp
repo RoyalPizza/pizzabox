@@ -1,6 +1,7 @@
 #include "core/file.hpp"
 #include "core/game.hpp"
 #include "core/log.hpp"
+#include "input/input.hpp"
 #include "memory/arena.hpp"
 #include "platform/platform.hpp"
 #include "renderer/camera.hpp"
@@ -81,6 +82,14 @@ constexpr float TEST_RUMBLE_SECONDS = 0.1f;
 constexpr Uint16 TEST_RUMBLE_LOW_RAW = 32767;
 constexpr Uint16 TEST_RUMBLE_HIGH_RAW = 65535;
 constexpr uint32_t TEST_NO_GAMEPAD_INDEX = 7;
+
+// Actions for the action tests, and stick positions below and past the press threshold.
+constexpr uint32_t TEST_ACTION_JUMP = 0;
+constexpr uint32_t TEST_ACTION_LEFT = 1;
+constexpr uint32_t TEST_ACTION_RIGHT = 2;
+constexpr float TEST_STICK_LIGHT = 0.3f;
+constexpr float TEST_STICK_FAR = 0.8f;
+constexpr int32_t TEST_MOUSE_MOVED_X = 5;
 
 // What the virtual gamepad was last asked to rumble.
 struct TestRumble
@@ -229,6 +238,7 @@ static void test_cursor(TestRun* run, PlatformState* platform);
 static void test_window_icon(TestRun* run, const PlatformState& platform);
 static void test_window_modes(TestRun* run, PlatformState* platform, RendererState* renderer);
 static void test_gamepads(TestRun* run, PlatformState* platform);
+static void test_actions(TestRun* run);
 static bool SDLCALL test_virtual_rumble(void* userdata, Uint16 low, Uint16 high);
 static bool test_window_covers_monitor(HWND window);
 static bool test_client_size_is(HWND window, int32_t width, int32_t height);
@@ -341,6 +351,7 @@ int main()
     test_window_icon(&run, platform);
     test_window_modes(&run, &platform, &renderer);
     test_gamepads(&run, &platform);
+    test_actions(&run);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -889,6 +900,102 @@ static void test_gamepads(TestRun* run, PlatformState* platform)
     SDL_DetachVirtualJoystick(id);
     platform_poll_events(platform);
     test_check(run, !pad.connected, "a removed gamepad leaves its slot");
+}
+
+// Actions from made-up platform input: pressed, down and released over frames; keys and gamepad
+// buttons on one action; stick directions with partial values; any of several gamepads;
+// rebinding; limits; the last device used.
+static void test_actions(TestRun* run)
+{
+    PlatformState platform = {};
+    InputState input = {};
+    input_bind_key(&input, TEST_ACTION_JUMP, PlatformKey::SPACE);
+    input_bind_gamepad_button(&input, TEST_ACTION_JUMP, PlatformGamepadButton::SOUTH);
+    input_bind_key(&input, TEST_ACTION_RIGHT, PlatformKey::RIGHT);
+    input_bind_gamepad_axis(&input, TEST_ACTION_RIGHT, PlatformGamepadAxis::LEFT_X, 1.0f);
+    input_bind_gamepad_axis(&input, TEST_ACTION_LEFT, PlatformGamepadAxis::LEFT_X, -1.0f);
+
+    input_update(&input, platform);
+    test_check(run, !input_is_down(input, TEST_ACTION_JUMP), "an action starts up");
+
+    bool* space = &platform.input.key_down[(uint32_t)PlatformKey::SPACE];
+    *space = true;
+    input_update(&input, platform);
+    test_check(run, input_is_pressed(input, TEST_ACTION_JUMP) &&
+                    input_is_down(input, TEST_ACTION_JUMP) &&
+                    input_get_value(input, TEST_ACTION_JUMP) == 1.0f,
+               "a bound key presses its action");
+    test_check(run, input_get_last_device(input) == InputDevice::KEYBOARD_MOUSE,
+               "a key makes the keyboard the last device");
+
+    input_update(&input, platform);
+    test_check(run, input_is_down(input, TEST_ACTION_JUMP) &&
+                    !input_is_pressed(input, TEST_ACTION_JUMP),
+               "a held action is pressed only on its first frame");
+
+    *space = false;
+    input_update(&input, platform);
+    test_check(run, input_is_released(input, TEST_ACTION_JUMP) &&
+                    !input_is_down(input, TEST_ACTION_JUMP),
+               "letting go releases the action");
+
+    PlatformGamepad* first = &platform.input.gamepads[0];
+    first->connected = true;
+    first->button_down[(uint32_t)PlatformGamepadButton::SOUTH] = true;
+    input_update(&input, platform);
+    test_check(run, input_is_pressed(input, TEST_ACTION_JUMP),
+               "a bound gamepad button presses the same action");
+    test_check(run, input_get_last_device(input) == InputDevice::GAMEPAD,
+               "a gamepad button makes the gamepad the last device");
+    first->button_down[(uint32_t)PlatformGamepadButton::SOUTH] = false;
+
+    first->axis[(uint32_t)PlatformGamepadAxis::LEFT_X] = TEST_STICK_LIGHT;
+    input_update(&input, platform);
+    test_check(run, input_get_value(input, TEST_ACTION_RIGHT) == TEST_STICK_LIGHT &&
+                    !input_is_down(input, TEST_ACTION_RIGHT) &&
+                    input_get_value(input, TEST_ACTION_LEFT) == 0.0f,
+               "a light push gives a partial value in its direction only");
+
+    first->axis[(uint32_t)PlatformGamepadAxis::LEFT_X] = TEST_STICK_FAR;
+    input_update(&input, platform);
+    test_check(run, input_is_pressed(input, TEST_ACTION_RIGHT),
+               "a push past the threshold presses the action");
+    first->axis[(uint32_t)PlatformGamepadAxis::LEFT_X] = 0.0f;
+
+    PlatformGamepad* second = &platform.input.gamepads[1];
+    second->connected = true;
+    second->axis[(uint32_t)PlatformGamepadAxis::LEFT_X] = -TEST_STICK_FAR;
+    input_update(&input, platform);
+    test_check(run, input_is_down(input, TEST_ACTION_LEFT) &&
+                    input_get_value(input, TEST_ACTION_LEFT) == TEST_STICK_FAR,
+               "any connected gamepad drives the actions");
+    second->axis[(uint32_t)PlatformGamepadAxis::LEFT_X] = 0.0f;
+
+    platform.input.mouse_x = TEST_MOUSE_MOVED_X;
+    input_update(&input, platform);
+    test_check(run, input_get_last_device(input) == InputDevice::KEYBOARD_MOUSE,
+               "moving the mouse makes the keyboard and mouse the last device");
+
+    input_clear_action(&input, TEST_ACTION_JUMP);
+    *space = true;
+    input_update(&input, platform);
+    test_check(run, !input_is_down(input, TEST_ACTION_JUMP),
+               "a cleared action has no bindings left");
+    test_check(run, input.binding_count == 3, "clearing removes only that action's bindings");
+    input_bind_key(&input, TEST_ACTION_JUMP, PlatformKey::ENTER);
+    platform.input.key_down[(uint32_t)PlatformKey::ENTER] = true;
+    input_update(&input, platform);
+    test_check(run, input_is_pressed(input, TEST_ACTION_JUMP), "a cleared action can be rebound");
+
+    log_info("The next 2 warnings are expected: the tests bind past the limits on purpose");
+    test_check(run, !input_bind_key(&input, INPUT_MAX_ACTIONS, PlatformKey::A),
+               "an action past the last is refused");
+    while (input.binding_count < INPUT_MAX_BINDINGS)
+    {
+        input_bind_key(&input, TEST_ACTION_LEFT, PlatformKey::A);
+    }
+    test_check(run, !input_bind_key(&input, TEST_ACTION_LEFT, PlatformKey::A),
+               "a binding past the last is refused");
 }
 
 // The virtual gamepad's rumble: records the strengths it was given.

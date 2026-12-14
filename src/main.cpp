@@ -1,6 +1,7 @@
 #include "audio/audio.hpp"
 #include "core/game.hpp"
 #include "core/log.hpp"
+#include "input/input.hpp"
 #include "platform/platform.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
@@ -20,7 +21,74 @@ constexpr int32_t WINDOW_HEIGHT = 720;
 constexpr int32_t GAME_WIDTH = 640;
 constexpr int32_t GAME_HEIGHT = 360;
 
-// Arrows or WASD pan the camera; the mouse wheel zooms in whole steps.
+// What the player can do in the demo, and the keys and gamepad controls for each.
+enum class DemoAction : uint32_t
+{
+    PAN_LEFT,
+    PAN_RIGHT,
+    PAN_UP,
+    PAN_DOWN,
+    ZOOM_IN,
+    ZOOM_OUT,
+    QUIT,
+    TOGGLE_VSYNC,
+    TOGGLE_DEBUG_SHAPES,
+    NEXT_WINDOW_MODE,
+};
+
+struct DemoKeyBinding
+{
+    DemoAction action;
+    PlatformKey key;
+};
+
+struct DemoButtonBinding
+{
+    DemoAction action;
+    PlatformGamepadButton button;
+};
+
+struct DemoAxisBinding
+{
+    DemoAction action;
+    PlatformGamepadAxis axis;
+    float direction;
+};
+
+constexpr DemoKeyBinding DEMO_KEY_BINDINGS[] = {
+    { DemoAction::PAN_LEFT, PlatformKey::LEFT },
+    { DemoAction::PAN_LEFT, PlatformKey::A },
+    { DemoAction::PAN_RIGHT, PlatformKey::RIGHT },
+    { DemoAction::PAN_RIGHT, PlatformKey::D },
+    { DemoAction::PAN_UP, PlatformKey::UP },
+    { DemoAction::PAN_UP, PlatformKey::W },
+    { DemoAction::PAN_DOWN, PlatformKey::DOWN },
+    { DemoAction::PAN_DOWN, PlatformKey::S },
+    { DemoAction::QUIT, PlatformKey::ESCAPE },
+    { DemoAction::TOGGLE_VSYNC, PlatformKey::V },
+    { DemoAction::TOGGLE_DEBUG_SHAPES, PlatformKey::F1 },
+    { DemoAction::NEXT_WINDOW_MODE, PlatformKey::F11 },
+};
+
+constexpr DemoButtonBinding DEMO_BUTTON_BINDINGS[] = {
+    { DemoAction::PAN_LEFT, PlatformGamepadButton::DPAD_LEFT },
+    { DemoAction::PAN_RIGHT, PlatformGamepadButton::DPAD_RIGHT },
+    { DemoAction::PAN_UP, PlatformGamepadButton::DPAD_UP },
+    { DemoAction::PAN_DOWN, PlatformGamepadButton::DPAD_DOWN },
+    { DemoAction::ZOOM_IN, PlatformGamepadButton::RIGHT_SHOULDER },
+    { DemoAction::ZOOM_OUT, PlatformGamepadButton::LEFT_SHOULDER },
+    { DemoAction::TOGGLE_DEBUG_SHAPES, PlatformGamepadButton::BACK },
+};
+
+constexpr DemoAxisBinding DEMO_AXIS_BINDINGS[] = {
+    { DemoAction::PAN_LEFT, PlatformGamepadAxis::LEFT_X, -1.0f },
+    { DemoAction::PAN_RIGHT, PlatformGamepadAxis::LEFT_X, 1.0f },
+    { DemoAction::PAN_UP, PlatformGamepadAxis::LEFT_Y, -1.0f },
+    { DemoAction::PAN_DOWN, PlatformGamepadAxis::LEFT_Y, 1.0f },
+};
+
+// Arrows, WASD, the d-pad or the left stick pan the camera (the stick by how far it is pushed);
+// the mouse wheel or the shoulder buttons zoom in whole steps.
 constexpr float CAMERA_PAN_SPEED = 200.0f;
 constexpr float CAMERA_MIN_ZOOM = 1.0f;
 constexpr float CAMERA_MAX_ZOOM = 4.0f;
@@ -117,6 +185,7 @@ constexpr const char* DEMO_PANEL_LINES[] = {
     "V TOGGLES VSYNC",
     "F1 SHOWS DEBUG SHAPES",
     "F11 CYCLES FULLSCREEN",
+    "GAMEPADS WORK TOO",
 };
 constexpr uint32_t DEMO_PANEL_LINE_COUNT = sizeof(DEMO_PANEL_LINES) / sizeof(DEMO_PANEL_LINES[0]);
 
@@ -207,8 +276,10 @@ static bool demo_load_audio(ResourceManager* resources, DemoAudio* demo_audio);
 static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float delta_seconds);
 static void demo_next_window_mode(PlatformState* platform, RendererState* renderer);
 static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds);
+static void demo_bind_actions(InputState* input);
 static void demo_update_camera(RendererCamera* camera,
-                               const PlatformState& platform,
+                               const InputState& input,
+                               float mouse_wheel,
                                float delta_seconds);
 static void demo_draw_panel(RendererState* renderer, const Font& font, float seconds);
 static void demo_draw_flag(RendererState* renderer, RendererTextureHandle texture, float seconds);
@@ -321,43 +392,37 @@ int main()
     bool window_shown = false;
     RendererCamera camera = { CAMERA_START.x, CAMERA_START.y, CAMERA_MIN_ZOOM };
     bool vsync = true;
-    bool vsync_key_was_down = false;
     bool debug_shapes = false;
-    bool debug_key_was_down = false;
-    bool window_mode_key_was_down = false;
+    InputState input = {};
+    demo_bind_actions(&input);
 
     while (true)
     {
         renderer_wait_for_frame(&renderer);
         platform_poll_events(&platform);
-        if (platform_should_quit(platform) || platform_is_key_down(platform, PlatformKey::ESCAPE))
+        input_update(&input, platform);
+        if (platform_should_quit(platform) || input_is_pressed(input, (uint32_t)DemoAction::QUIT))
         {
             break;
         }
 
-        bool vsync_key_down = platform_is_key_down(platform, PlatformKey::V);
-        if (vsync_key_down && !vsync_key_was_down)
+        if (input_is_pressed(input, (uint32_t)DemoAction::TOGGLE_VSYNC))
         {
             vsync = !vsync;
             renderer_set_vsync(&renderer, vsync);
             log_info("Vsync %s", vsync ? "on" : "off");
         }
-        vsync_key_was_down = vsync_key_down;
 
-        bool debug_key_down = platform_is_key_down(platform, PlatformKey::F1);
-        if (debug_key_down && !debug_key_was_down)
+        if (input_is_pressed(input, (uint32_t)DemoAction::TOGGLE_DEBUG_SHAPES))
         {
             debug_shapes = !debug_shapes;
         }
-        debug_key_was_down = debug_key_down;
 
-        // F11 cycles windowed, borderless fullscreen and exclusive fullscreen.
-        bool window_mode_key_down = platform_is_key_down(platform, PlatformKey::F11);
-        if (window_mode_key_down && !window_mode_key_was_down)
+        // Cycles windowed, borderless fullscreen and exclusive fullscreen.
+        if (input_is_pressed(input, (uint32_t)DemoAction::NEXT_WINDOW_MODE))
         {
             demo_next_window_mode(&platform, &renderer);
         }
-        window_mode_key_was_down = window_mode_key_down;
 
         // A minimized window has nothing to draw: sleep until a message arrives.
         if (platform.width == 0 || platform.height == 0)
@@ -398,7 +463,7 @@ int main()
 
         demo_update_audio(&audio, &demo_audio, delta_seconds);
         demo_update_stats(&stats, renderer, delta_seconds);
-        demo_update_camera(&camera, platform, delta_seconds);
+        demo_update_camera(&camera, input, platform.input.mouse_wheel, delta_seconds);
 
         // The mouse is in window pixels: undo the scaling to game pixels, then the camera.
         int32_t game_width = 0;
@@ -560,43 +625,46 @@ static void demo_update_stats(DemoStats* stats, const RendererState& renderer, d
     stats->seconds_until_refresh = STATS_REFRESH_SECONDS;
 }
 
+static void demo_bind_actions(InputState* input)
+{
+    for (const DemoKeyBinding& binding : DEMO_KEY_BINDINGS)
+    {
+        input_bind_key(input, (uint32_t)binding.action, binding.key);
+    }
+
+    for (const DemoButtonBinding& binding : DEMO_BUTTON_BINDINGS)
+    {
+        input_bind_gamepad_button(input, (uint32_t)binding.action, binding.button);
+    }
+
+    for (const DemoAxisBinding& binding : DEMO_AXIS_BINDINGS)
+    {
+        input_bind_gamepad_axis(input, (uint32_t)binding.action, binding.axis, binding.direction);
+    }
+}
+
 static void demo_update_camera(RendererCamera* camera,
-                               const PlatformState& platform,
+                               const InputState& input,
+                               float mouse_wheel,
                                float delta_seconds)
 {
+    // Keys give 1; the stick gives how far it is pushed, so it pans slower near the center.
     float step = CAMERA_PAN_SPEED * delta_seconds / camera->zoom;
-
-    if (platform_is_key_down(platform, PlatformKey::LEFT) ||
-        platform_is_key_down(platform, PlatformKey::A))
-    {
-        camera->x -= step;
-    }
-
-    if (platform_is_key_down(platform, PlatformKey::RIGHT) ||
-        platform_is_key_down(platform, PlatformKey::D))
-    {
-        camera->x += step;
-    }
-
-    if (platform_is_key_down(platform, PlatformKey::UP) ||
-        platform_is_key_down(platform, PlatformKey::W))
-    {
-        camera->y -= step;
-    }
-
-    if (platform_is_key_down(platform, PlatformKey::DOWN) ||
-        platform_is_key_down(platform, PlatformKey::S))
-    {
-        camera->y += step;
-    }
+    float right = input_get_value(input, (uint32_t)DemoAction::PAN_RIGHT) -
+                  input_get_value(input, (uint32_t)DemoAction::PAN_LEFT);
+    float down = input_get_value(input, (uint32_t)DemoAction::PAN_DOWN) -
+                 input_get_value(input, (uint32_t)DemoAction::PAN_UP);
+    camera->x += right * step;
+    camera->y += down * step;
 
     // Whole zoom steps keep pixel art even.
-    float wheel = platform.input.mouse_wheel;
-    if (wheel > 0.0f && camera->zoom < CAMERA_MAX_ZOOM)
+    bool zoom_in = mouse_wheel > 0.0f || input_is_pressed(input, (uint32_t)DemoAction::ZOOM_IN);
+    bool zoom_out = mouse_wheel < 0.0f || input_is_pressed(input, (uint32_t)DemoAction::ZOOM_OUT);
+    if (zoom_in && camera->zoom < CAMERA_MAX_ZOOM)
     {
         camera->zoom += 1.0f;
     }
-    else if (wheel < 0.0f && camera->zoom > CAMERA_MIN_ZOOM)
+    else if (zoom_out && camera->zoom > CAMERA_MIN_ZOOM)
     {
         camera->zoom -= 1.0f;
     }

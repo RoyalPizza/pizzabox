@@ -172,9 +172,16 @@ Missing features:
    whole platform layer (e.g. when Linux starts).
 9. **Action mapping and pressed/released.** Docs disagree: the Claude Doc puts it in the engine
    with TOML bindings and game code only asks about actions; this file said the game layer.
-   **To build in the engine, kept very simple** (like Godot's Input Map): actions bound to keys,
-   mouse buttons and gamepad buttons or stick directions; down, pressed, released per frame; the
-   last device used. Bindings in code until the TOML parser is added.
+   **Done in the engine, kept very simple** (like Godot's Input Map): `src/input/input.hpp`.
+   The game numbers its actions (an enum cast to `uint32_t`) and binds each to keys, mouse
+   buttons, gamepad buttons or stick/trigger directions (`input_bind_*`, `input_clear_action`
+   to rebind); `input_update` once per frame after polling; `input_is_down/pressed/released`,
+   `input_get_value` (0 to 1, partial for sticks), `input_get_last_device`. Every connected
+   gamepad drives every action (one player). Limits: 64 actions, 256 bindings. Bindings in code
+   until the TOML parser is added. The demo now uses actions (pan by d-pad or stick, zoom by
+   shoulders, debug shapes by Back). Tests: pressed/down/released, keys and buttons on one
+   action, partial stick values, two gamepads, rebinding, limits, last device (239 checks); the
+   real demo quits on a posted Escape and cycles window modes on posted F11 presses.
 10. **More keys and buttons**: numpad, Delete/Insert/Home/End/PgUp/PgDn, punctuation, left/right
     modifiers apart, mouse buttons 4 and 5, horizontal wheel, and keys by physical position
     (WASD stays WASD on AZERTY). **Done:** 125 keys read by scan code (named after the US key in
