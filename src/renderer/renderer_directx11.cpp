@@ -1150,13 +1150,16 @@ void renderer_draw_mesh(RendererState* renderer,
         const RendererVertex& third_corner = vertices[c];
         uint32_t third_color = directx11_pack_color(third_corner.color);
 
+        // Written field by field from local values: corners points into GPU memory that is very
+        // slow to read back, so it is never read (corners[3] = corners[2] would read it).
+        Directx11Vertex third = { third_corner.x, third_corner.y, third_corner.u, third_corner.v,
+                                  third_color, slot };
         corners[0] = { first_corner.x, first_corner.y, first_corner.u, first_corner.v,
                        directx11_pack_color(first_corner.color), slot };
         corners[1] = { second_corner.x, second_corner.y, second_corner.u, second_corner.v,
                        directx11_pack_color(second_corner.color), slot };
-        corners[2] = { third_corner.x, third_corner.y, third_corner.u, third_corner.v,
-                       third_color, slot };
-        corners[3] = corners[2];
+        corners[2] = third;
+        corners[3] = third;
     }
 }
 
@@ -2584,6 +2587,8 @@ static bool directx11_open_batch(Directx11State* directx11)
     return true;
 }
 
+// The returned vertices live in mapped GPU memory, which is write-combined: write them, never
+// read them back (a read costs hundreds of nanoseconds).
 // Returns space for one quad's 4 vertices in the open batch, opening or flushing batches as
 // needed, and the texture slot to write into them. Returns nullptr if the GPU can't take it.
 static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,

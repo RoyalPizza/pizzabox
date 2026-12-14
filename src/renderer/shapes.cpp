@@ -94,12 +94,21 @@ void shapes_draw_circle(RendererState* renderer,
     uint16_t indices[CIRCLE_MAX_SEGMENTS * TRIANGLE_CORNERS];
     uint32_t segments = shapes_circle_segments(radius);
 
+    // The edge point is turned one segment at a time (2 multiplies) instead of calling sin and
+    // cos for every segment.
+    float step_cosine = cosf(TWO_PI / (float)segments);
+    float step_sine = sinf(TWO_PI / (float)segments);
+    float edge_x = 1.0f;
+    float edge_y = 0.0f;
+
     vertices[0] = RendererVertex{ center.x, center.y, 0, 0, color };
     for (uint32_t segment = 0; segment < segments; ++segment)
     {
-        float angle = TWO_PI * (float)segment / (float)segments;
-        vertices[segment + 1] = RendererVertex{ center.x + cosf(angle) * radius,
-                                                center.y + sinf(angle) * radius, 0, 0, color };
+        vertices[segment + 1] = RendererVertex{ center.x + edge_x * radius,
+                                                center.y + edge_y * radius, 0, 0, color };
+        float next_x = edge_x * step_cosine - edge_y * step_sine;
+        edge_y = edge_x * step_sine + edge_y * step_cosine;
+        edge_x = next_x;
 
         uint16_t* triangle = indices + segment * TRIANGLE_CORNERS;
         triangle[0] = 0;
@@ -134,15 +143,20 @@ void shapes_draw_circle_outline(RendererState* renderer,
     uint32_t segments = shapes_circle_segments(radius);
     float inner = radius - thickness;
 
+    float step_cosine = cosf(TWO_PI / (float)segments);
+    float step_sine = sinf(TWO_PI / (float)segments);
+    float cosine = 1.0f;
+    float sine = 0.0f;
+
     for (uint32_t segment = 0; segment < segments; ++segment)
     {
-        float angle = TWO_PI * (float)segment / (float)segments;
-        float cosine = cosf(angle);
-        float sine = sinf(angle);
         vertices[segment * 2] = RendererVertex{ center.x + cosine * radius,
                                                 center.y + sine * radius, 0, 0, color };
         vertices[segment * 2 + 1] = RendererVertex{ center.x + cosine * inner,
                                                     center.y + sine * inner, 0, 0, color };
+        float next_cosine = cosine * step_cosine - sine * step_sine;
+        sine = cosine * step_sine + sine * step_cosine;
+        cosine = next_cosine;
 
         uint16_t outer_here = (uint16_t)(segment * 2);
         uint16_t inner_here = (uint16_t)(outer_here + 1);

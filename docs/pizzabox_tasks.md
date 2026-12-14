@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 22: Stress Test After The Renderer Features
+**Status:** Done. `bin/benchmark.exe [msaa <samples>] [gamma]`.
+
+- New stress cases: 100k-triangle moving mesh, 10k circles, 50k lines, 100 render target switches a frame, shader texture switches, and a game-like frame (82x47 tilemap, 1000 sprites, minimap render target, debug shapes, text) through a scrolling camera.
+- Found and fixed: meshes (and the shapes built on them) read a vertex back from mapped GPU memory once per triangle. That memory is write-combined and very slow to read: 100k mesh triangles took 24.4 ms; now 1.5 ms. Circles 79.6 ms -> 1.9 ms CPU, lines 24.3 -> 1.9 ms, the game frame 0.67 -> 0.35 ms. Circles also turn their edge point instead of calling sin/cos per segment.
+- 99th-percentile frame times, all four configurations (default, 4x MSAA, gamma, both): the worst case anywhere is 3.1 ms (100k rotated sprites); the game-like frame is 0.47-0.85 ms. 4x MSAA adds at most ~0.6 ms of GPU time; gamma correction costs nothing measurable.
+
 ## Goal 21: Compressed Textures (Renderer Side)
 **Status:** Done for the renderer; an encoder tool is still to be chosen.
 
