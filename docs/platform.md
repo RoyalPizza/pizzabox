@@ -252,11 +252,16 @@ for input lag is the renderer's frame latency (2 frames).
 
 ## Testing
 
-- `bin/engine_tests.exe` (239 checks). Platform tests use the hidden test window and send it the
-  messages Windows would (`WM_KEYDOWN` with scan codes, `WM_CHAR`, `WM_DPICHANGED`, focus, cursor),
-  so they need no person at the keyboard. Gamepad tests attach SDL's virtual gamepad (buttons,
-  sticks, triggers, rumble, plugging in and out). Action tests feed made-up `PlatformState`
-  input. The cursor tests briefly clip the real cursor.
+- `bin/engine_tests.exe`. Platform tests use the hidden test window and send it the messages
+  Windows would (`WM_KEYDOWN` with scan codes, `WM_CHAR`, `WM_DPICHANGED`, focus, cursor), so they
+  need no person at the keyboard. Gamepad tests attach SDL's virtual gamepad (buttons, sticks,
+  triggers, rumble, plugging in and out). Action tests feed made-up `PlatformState` input. The
+  cursor tests briefly clip the real cursor; the minimized-window tests briefly show the window.
+- **Misuse tests**: values past every key, button, axis and mode list; text filling the frame's
+  buffer; size and mode changes while minimized; titles too long or not UTF-8; a failed init.
+- **Storm and chaos**: 30,000 random input messages mixed with mode, cursor and text changes;
+  3000 frames of random device states through random action bindings.
+- **Leak tests**: 20 platform starts and stops; nothing may leak but SDL's own known handle.
 - The tests link the game's icon and include SDL for the virtual gamepad.
 - Real-app checks: start `bin/pizzabox.exe` and post messages to its window (Escape quits through
   the QUIT action; F11 cycles window modes). Hold posted keys longer than a frame.

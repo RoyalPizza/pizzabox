@@ -253,9 +253,23 @@ Rules that keep it fast (each was a real bug or regression):
 
 ## Testing
 
-- `bin/engine_tests.exe` (all engine checks, 239 with the platform's), run from the repo root after `build.bat`. Renderer tests
-  draw into a hidden 64 x 64 window and read pixels back with `renderer_capture_frame`. Exits
+- `bin/engine_tests.exe` (all engine checks), run from the repo root after `build.bat`. Renderer
+  tests draw into a hidden 64 x 64 window and read pixels back with `renderer_capture_frame`; one
+  shows the window and reads what it really shows (`PrintWindow`), so a blank window fails. Exits
   non-zero on failure. Expected error lines are announced by an `[info]` line first.
+- **Misuse tests**: stale handles past 65536 reuses, guessed handles of the renderer's own
+  textures, overflowing update regions, values that aren't blend modes, NaN, compressed data of
+  the wrong size, a window size the GPU refuses (the renderer stops cleanly, every call stays
+  safe).
+- **Chaos tests**: 240 frames of random valid calls (every draw kind, state, target, shader,
+  update, destroy and remake, resize), on a plain renderer and on one with every opt-in feature;
+  nothing may log a problem, which in Debug includes every Direct3D debug-layer message.
+- **Leak tests**: 40 renderer restarts in every mode with big textures and targets left for
+  shutdown; memory, handles and GPU memory must stay put (driver memory moves by ~20 MB on its
+  own, so the test looks twice).
+- `engine_tests fuzz N`: only the parser fuzzer, N rounds. Build `engine_tests` with
+  `/fsanitize=address` for long runs (500,000 rounds were clean on 2026-12-14); run it with
+  `ASAN_OPTIONS=allocator_may_return_null=1`, since a test asks for an impossible arena.
 - `bin/benchmark.exe [msaa <samples>] [gamma]`: every stress case, one line each.
 - `python tools/compare_godot.py`: the same scenes in pizzabox and an exported Godot build.
 - In Debug builds the D3D debug layer's messages go to the log; a clean run logs none (except the

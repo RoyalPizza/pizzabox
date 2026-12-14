@@ -19,6 +19,7 @@
 #include <dxgi1_6.h>
 #include <imm.h>
 #include <psapi.h>
+#include <xaudio2.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -162,6 +163,12 @@ constexpr uint32_t TEST_STORM_ROUNDS = 200;
 constexpr uint32_t TEST_STORM_MESSAGES = 150;
 constexpr uint32_t TEST_ACTION_CHAOS_FRAMES = 3000;
 constexpr uint32_t TEST_ACTION_CHAOS_ACTIONS = 12;
+
+// Audio: a one-second sound fills every voice; more sounds cut off the oldest. Skipped without
+// an audio device.
+constexpr uint32_t TEST_SOUND_BYTES = 88200;
+constexpr uint32_t TEST_SOUND_RATE = 44100;
+constexpr DWORD TEST_SOUND_SETTLE_MILLISECONDS = 50;
 
 struct TestResources
 {
@@ -381,6 +388,8 @@ static bool test_red_rect_shows(RendererState* renderer);
 static void test_platform_misuse(TestRun* run, PlatformState* platform);
 static void test_message_storm(TestRun* run, PlatformState* platform);
 static void test_action_chaos(TestRun* run);
+static void test_audio_voices(TestRun* run);
+static AudioVoice* test_newest_voice(AudioManager* audio);
 static void test_minimized_window(TestRun* run, PlatformState* platform);
 static void test_platform_init_titles(TestRun* run);
 static bool test_window_shows_red(const PlatformState& platform, RendererState* renderer);
@@ -538,6 +547,7 @@ int main(int argc, char** argv)
     test_resource_packs(&run, &renderer);
     test_ppm_textures(&run, &renderer);
     test_wav_parsing(&run);
+    test_audio_voices(&run);
     test_fuzz_parsers(&run, &renderer, TEST_FUZZ_ROUNDS);
 
     test_game_updates(&run);
@@ -994,6 +1004,73 @@ static void test_wav_parsing(TestRun* run)
                "a file shorter than a WAV header is refused");
     memcpy(wav + 12, "junk", 4);
     test_check(run, !audio_load_wav(&sound, wav, size), "a WAV without a format chunk is refused");
+}
+
+// Voices: when all are busy the oldest one-shot is cut off and the new sound starts at once
+// (alone on its voice); 16 loops leave no voice; a sound in another format gets a voice of its
+// format.
+static void test_audio_voices(TestRun* run)
+{
+    AudioManager audio = {};
+    if (!audio_init(&audio))
+    {
+        log_info("No audio device: the voice tests are skipped");
+        audio_shutdown(&audio);
+        return;
+    }
+
+    static uint8_t wav[TEST_WAV_HEADER_SIZE + TEST_SOUND_BYTES];
+    test_make_wav(wav, 1, 16, TEST_SOUND_BYTES);
+    memcpy(wav + TEST_WAV_RATE_OFFSET, &TEST_SOUND_RATE, sizeof(TEST_SOUND_RATE));
+    AudioSound sound = {};
+    bool loaded = audio_load_wav(&sound, wav, sizeof(wav));
+
+    bool all_played = loaded;
+    for (uint32_t index = 0; index < AUDIO_MAX_VOICES; ++index)
+    {
+        all_played = all_played && audio_play_sound(&audio, sound, false);
+    }
+    Sleep(TEST_SOUND_SETTLE_MILLISECONDS);
+    bool replaced = audio_play_sound(&audio, sound, false);
+    AudioVoice* newest = test_newest_voice(&audio);
+    XAUDIO2_VOICE_STATE voice_state = {};
+    newest->voice->GetState(&voice_state, 0);
+    test_check(run, all_played && replaced && voice_state.BuffersQueued == 1 &&
+                    voice_state.SamplesPlayed == 0,
+               "with every voice busy, a new sound cuts off the oldest and starts alone");
+
+    uint8_t other[TEST_FILE_CAPACITY];
+    uint32_t other_size = test_make_wav(other, 2, 8, TEST_WAV_SAMPLE_BYTES);
+    AudioSound other_sound = {};
+    bool other_played = audio_load_wav(&other_sound, other, other_size) &&
+                        audio_play_sound(&audio, other_sound, false);
+    newest = test_newest_voice(&audio);
+    test_check(run, other_played && newest->channels == 2 && newest->bits_per_sample == 8,
+               "a sound in another format gets a voice of its format");
+
+    for (uint32_t index = 0; index < AUDIO_MAX_VOICES; ++index)
+    {
+        audio_play_sound(&audio, sound, true);
+    }
+    log_info("The next 2 errors are expected: every voice loops, then the sound is empty");
+    test_check(run, !audio_play_sound(&audio, sound, false),
+               "with every voice looping, a new sound is refused");
+    test_check(run, !audio_play_sound(&audio, AudioSound{}, false), "an empty sound is refused");
+    audio_shutdown(&audio);
+}
+
+// The voice that played last.
+static AudioVoice* test_newest_voice(AudioManager* audio)
+{
+    AudioVoice* newest = &audio->voices[0];
+    for (AudioVoice& voice : audio->voices)
+    {
+        if (voice.play_order > newest->play_order)
+        {
+            newest = &voice;
+        }
+    }
+    return newest;
 }
 
 // Random damage to a good pack, PPM and WAV: flipped bytes, extreme numbers, cut-off ends. Nothing

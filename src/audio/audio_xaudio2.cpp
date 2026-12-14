@@ -29,6 +29,7 @@ constexpr uint16_t WAV_BITS_32 = 32;
 
 static AudioVoice* audio_choose_voice(AudioManager* audio);
 static bool audio_create_voice(AudioManager* audio, AudioVoice* slot, const AudioSound& sound);
+static bool audio_is_voice_busy(const AudioVoice& slot);
 static uint16_t audio_read_u16(const uint8_t* data);
 static uint32_t audio_read_u32(const uint8_t* data);
 static void audio_read_format(AudioSound* sound,
@@ -189,12 +190,14 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
         return false;
     }
 
-    // A voice can only play the format it was created with; otherwise make a new one.
+    // A voice can only play the format it was created with. A voice still playing (the oldest
+    // sound, cut off) is destroyed too: DestroyVoice stops it at once, while Stop and
+    // FlushSourceBuffers keep the buffer being played, so the old sound would play on and the
+    // new one would wait behind it.
     bool same_format = slot->channels == sound.channels &&
                        slot->samples_per_second == sound.samples_per_second &&
                        slot->bits_per_sample == sound.bits_per_sample;
-
-    if (slot->voice && !same_format)
+    if (slot->voice && (!same_format || audio_is_voice_busy(*slot)))
     {
         slot->voice->DestroyVoice();
         *slot = {};
@@ -205,26 +208,13 @@ bool audio_play_sound(AudioManager* audio, const AudioSound& sound, bool loop)
         return false;
     }
 
-    // The voice may still be playing a sound that is being cut off.
-    HRESULT result = slot->voice->Stop(0);
-    if (SUCCEEDED(result))
-    {
-        result = slot->voice->FlushSourceBuffers();
-    }
-
-    if (FAILED(result))
-    {
-        log_error("Stopping a voice failed (0x%08lx)", (unsigned long)result);
-        return false;
-    }
-
     XAUDIO2_BUFFER buffer = {};
     buffer.AudioBytes = sound.sample_data_size;
     buffer.pAudioData = sound.sample_data;
     buffer.Flags = XAUDIO2_END_OF_STREAM;
     buffer.LoopCount = loop ? XAUDIO2_LOOP_INFINITE : 0;
 
-    result = slot->voice->SubmitSourceBuffer(&buffer);
+    HRESULT result = slot->voice->SubmitSourceBuffer(&buffer);
     if (SUCCEEDED(result))
     {
         result = slot->voice->Start(0);
@@ -265,9 +255,7 @@ static AudioVoice* audio_choose_voice(AudioManager* audio)
             continue;
         }
 
-        XAUDIO2_VOICE_STATE state = {};
-        slot.voice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-        if (state.BuffersQueued == 0)
+        if (!audio_is_voice_busy(slot))
         {
             return &slot;
         }
@@ -284,6 +272,14 @@ static AudioVoice* audio_choose_voice(AudioManager* audio)
     }
 
     return oldest;
+}
+
+// Whether the slot's voice still has a sound queued or playing.
+static bool audio_is_voice_busy(const AudioVoice& slot)
+{
+    XAUDIO2_VOICE_STATE state = {};
+    slot.voice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    return state.BuffersQueued > 0;
 }
 
 // Creates the voice in slot for sound's format. Returns false and logs on failure.
