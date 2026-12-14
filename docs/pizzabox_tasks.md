@@ -106,6 +106,9 @@ Bugs and reliability:
 1. **The game freezes while the window is dragged or resized.** Windows runs its own move loop
    inside `DispatchMessage`, so `platform_poll_events` doesn't return until the mouse is let go
    (measured: no frames for all of a 507 ms move). Audio keeps playing.
+   **Decided: leave it.** Common in games; the 0.25 s frame clamp stops a catch-up burst after.
+   The fixes were a window thread (a lock, and window calls handed across threads) or running a
+   frame from a timer inside the window procedure (a callback, against the C++ standard).
 2. **Presses shorter than one frame are lost.** The game only sees "down now", so a key that
    goes down and up between two polls is never seen (measured).
 3. **DPI.** Window borders are sized with the main monitor's DPI, not the DPI of the monitor the
