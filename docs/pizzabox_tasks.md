@@ -93,6 +93,14 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 14: HD Art Support (Opt-In)
+**Status:** Done. Pixel art is unchanged by default.
+
+- `RendererTextureDescription.filter`: PIXEL (default) or SMOOTH. SMOOTH textures are premultiplied on upload (through a fixed scratch buffer, no allocation), get a GPU-built mipmap chain, and are sampled with filtering; the shader turns them back into straight alpha, so everything downstream treats both kinds the same. A per-batch mask tells the shader which slots are smooth; both kinds share draws.
+- `RendererDescription.scale_mode`: INTEGER (default) or FIT (any scale, smooth).
+- Shader warnings now fail the build too, and the engine header's lines are reported under its own name. This caught an old warning in `sample_slot`.
+- Tests: PIXEL stays crisp, SMOOTH blends, no fringe at see-through edges, mipmaps average a checkerboard, mixed batching, FIT placement (110 checks). Smooth sprites cost no more GPU time than pixel ones.
+
 ## Goal 13: Build-Time Shaders
 **Status:** Done.
 

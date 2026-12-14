@@ -22,7 +22,11 @@
 constexpr int ENGINE_ARGUMENT_COUNT = 3;
 constexpr int PIXEL_ARGUMENT_COUNT = 4;
 constexpr uint32_t BYTES_PER_LINE = 16;
-constexpr UINT COMPILE_FLAGS = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+constexpr UINT COMPILE_FLAGS = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3 |
+                               D3DCOMPILE_WARNINGS_ARE_ERRORS;
+
+// Errors in the engine's header and footer are reported under this name, not the shader's.
+constexpr const char* HEADER_LINE_DIRECTIVE = "#line 1 \"pizzabox shader header\"\n";
 
 static bool compile(const std::string& source,
                     const char* name,
@@ -84,7 +88,8 @@ static bool compile(const std::string& source,
 // under its own name, then the engine footer.
 static std::string pixel_source(const char* name, const char* source, size_t source_length)
 {
-    std::string joined = SHADER_HEADER;
+    std::string joined = HEADER_LINE_DIRECTIVE;
+    joined += SHADER_HEADER;
     joined += "#line 1 \"";
     joined += name;
     joined += "\"\n";
@@ -148,7 +153,8 @@ static bool compile_engine(const char* output_path)
     std::string default_source = pixel_source("default", SHADER_DEFAULT_PIXEL_SOURCE,
                                               strlen(SHADER_DEFAULT_PIXEL_SOURCE));
 
-    bool compiled = compile(SHADER_HEADER, "engine vertex shader", SHADER_VERTEX_ENTRY_POINT,
+    std::string vertex_source = std::string(HEADER_LINE_DIRECTIVE) + SHADER_HEADER;
+    bool compiled = compile(vertex_source, "engine vertex shader", SHADER_VERTEX_ENTRY_POINT,
                             SHADER_VERTEX_TARGET, &vertex) &&
                     compile(default_source, "default", SHADER_PIXEL_ENTRY_POINT,
                             SHADER_PIXEL_TARGET, &pixel);

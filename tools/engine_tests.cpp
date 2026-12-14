@@ -57,6 +57,24 @@ constexpr float CHANNEL_SCALE = 255.0f;
 constexpr float ROUND_UP = 0.5f;
 constexpr uint32_t RGB_CHANNELS = 3;
 
+// Smooth texture tests: red next to see-through white (straight filtering would show a pale
+// fringe), and a 1-texel black and white checkerboard (mipmaps average it to grey when small).
+constexpr uint32_t CLEAR_WHITE_PIXEL = 0x00ffffff;
+constexpr uint32_t RED_CLEAR_PIXELS[] = { RED_PIXEL, CLEAR_WHITE_PIXEL };
+constexpr int32_t CHECKER_SIZE = 64;
+constexpr uint32_t BLACK_PIXEL = 0xff000000;
+constexpr uint32_t WHITE_OPAQUE_PIXEL = 0xffffffff;
+constexpr int32_t CHECKER_DRAWN_SIZE = 8;
+constexpr uint8_t MIDDLE_LOW = 96;
+constexpr uint8_t MIDDLE_HIGH = 160;
+constexpr uint8_t FRINGE_LIMIT = 8;
+
+// FIT test: a 48x24 game in the 64x64 window scales by 4/3 (INTEGER would use 1).
+constexpr int32_t FIT_GAME_WIDTH = 48;
+constexpr int32_t FIT_GAME_HEIGHT = 24;
+constexpr float FIT_SCALE = 64.0f / 48.0f;
+constexpr float FIT_BAR = (64.0f - 24.0f * (64.0f / 48.0f)) / 2.0f;
+
 // Render target tests use a target two squares wide and tall.
 constexpr int32_t TARGET_SIZE = 32;
 
@@ -109,6 +127,8 @@ static bool test_pixel_near(const uint8_t* pixels, int32_t x, int32_t y,
 static void test_blend_modes(TestRun* run, RendererState* renderer);
 static void test_scissor(TestRun* run, RendererState* renderer);
 static void test_render_targets(TestRun* run, RendererState* renderer);
+static void test_smooth_textures(TestRun* run, RendererState* renderer);
+static void test_fit_scaling(TestRun* run, RendererState* renderer, const PlatformState& platform);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
                                        RendererState* renderer,
@@ -153,8 +173,10 @@ int main()
     test_blend_modes(&run, &renderer);
     test_scissor(&run, &renderer);
     test_render_targets(&run, &renderer);
+    test_smooth_textures(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
+    test_fit_scaling(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
 
@@ -1077,4 +1099,133 @@ static void test_render_targets(TestRun* run, RendererState* renderer)
                "switching targets starts a new draw");
 
     renderer_destroy_texture(renderer, target);
+}
+
+static void test_smooth_textures(TestRun* run, RendererState* renderer)
+{
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+
+    // The 2x1 red/green texture stretched to 64x16, once PIXEL and once SMOOTH.
+    RendererTextureDescription crisp_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureDescription smooth_description = { 2, 1, RED_GREEN_PIXELS };
+    smooth_description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle crisp = renderer_create_texture(renderer, crisp_description);
+    RendererTextureHandle smooth = renderer_create_texture(renderer, smooth_description);
+    test_check(run, crisp.value != 0 && smooth.value != 0, "PIXEL and SMOOTH textures create");
+
+    float half = (float)WINDOW_SIZE / 2.0f;
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, crisp, RendererRect{ 0, 0, (float)WINDOW_SIZE, SQUARE_SIZE });
+    renderer_draw_texture(renderer, smooth,
+                          RendererRect{ 0, SQUARE_SIZE, (float)WINDOW_SIZE, SQUARE_SIZE });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    int32_t middle = (int32_t)half;
+    int32_t crisp_row = SQUARE_CENTER;
+    int32_t smooth_row = (int32_t)SQUARE_SIZE + SQUARE_CENTER;
+    test_check(run, captured && test_pixel_is(pixels.data(), middle - 1, crisp_row,
+                                              TestColor{ CHANNEL_MAX, 0, 0 }) &&
+                        test_pixel_is(pixels.data(), middle, crisp_row,
+                                      TestColor{ 0, CHANNEL_MAX, 0 }),
+               "a PIXEL texture keeps a hard edge when stretched");
+
+    int32_t blend_index = smooth_row * WINDOW_SIZE + middle;
+    const uint8_t* blend = pixels.data() + blend_index * RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && blend[0] > MIDDLE_LOW && blend[0] < MIDDLE_HIGH &&
+                        blend[1] > MIDDLE_LOW && blend[1] < MIDDLE_HIGH,
+               "a SMOOTH texture blends between texels when stretched");
+    test_check(run, captured && test_pixel_is(pixels.data(), 0, smooth_row,
+                                              TestColor{ CHANNEL_MAX, 0, 0 }),
+               "a SMOOTH texture keeps its own colors away from the blend");
+
+    // Red beside see-through white, SMOOTH, stretched over black: the edge fades red to black
+    // with no pale fringe (green and blue stay near 0).
+    RendererTextureDescription edge_description = { 2, 1, RED_CLEAR_PIXELS };
+    edge_description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle edge = renderer_create_texture(renderer, edge_description);
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, edge, RendererRect{ 0, 0, (float)WINDOW_SIZE, SQUARE_SIZE });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    const uint8_t* fringe = pixels.data() + (SQUARE_CENTER * WINDOW_SIZE + middle) *
+                                                RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && fringe[0] > MIDDLE_LOW && fringe[1] < FRINGE_LIMIT &&
+                        fringe[2] < FRINGE_LIMIT,
+               "SMOOTH textures fade see-through edges without a pale fringe");
+
+    // A 1-texel checkerboard drawn 8 times smaller: mipmaps average it to grey; PIXEL picks
+    // single texels, pure black or white.
+    std::array<uint32_t, CHECKER_SIZE * CHECKER_SIZE> checker = {};
+    for (int32_t y = 0; y < CHECKER_SIZE; ++y)
+    {
+        for (int32_t x = 0; x < CHECKER_SIZE; ++x)
+        {
+            checker[y * CHECKER_SIZE + x] = ((x + y) % 2 == 0) ? BLACK_PIXEL : WHITE_OPAQUE_PIXEL;
+        }
+    }
+
+    RendererTextureDescription checker_description = { CHECKER_SIZE, CHECKER_SIZE,
+                                                       checker.data() };
+    RendererTextureHandle checker_crisp = renderer_create_texture(renderer, checker_description);
+    checker_description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle checker_smooth = renderer_create_texture(renderer, checker_description);
+
+    float small = (float)CHECKER_DRAWN_SIZE;
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, checker_crisp, RendererRect{ 0, 0, small, small });
+    renderer_draw_texture(renderer, checker_smooth, RendererRect{ small, 0, small, small });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    const uint8_t* picked = pixels.data() + (2 * WINDOW_SIZE + 2) * RGBA_BYTES_PER_PIXEL;
+    const uint8_t* averaged = pixels.data() + (2 * WINDOW_SIZE + CHECKER_DRAWN_SIZE + 2) *
+                                                  RGBA_BYTES_PER_PIXEL;
+    test_check(run, captured && (picked[0] == 0 || picked[0] == CHANNEL_MAX),
+               "a PIXEL texture drawn small shows single texels");
+    test_check(run, captured && averaged[0] > MIDDLE_LOW && averaged[0] < MIDDLE_HIGH,
+               "a SMOOTH texture drawn small is averaged by its mipmaps");
+
+    // PIXEL and SMOOTH textures batch together.
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.draw_calls == 1, "PIXEL and SMOOTH textures share a draw");
+
+    renderer_destroy_texture(renderer, checker_smooth);
+    renderer_destroy_texture(renderer, checker_crisp);
+    renderer_destroy_texture(renderer, edge);
+    renderer_destroy_texture(renderer, smooth);
+    renderer_destroy_texture(renderer, crisp);
+}
+
+// Restarts the renderer with a 48x24 game in FIT mode: it scales by 4/3 to fill the width.
+static void test_fit_scaling(TestRun* run, RendererState* renderer, const PlatformState& platform)
+{
+    renderer_shutdown(renderer);
+
+    RendererDescription description = {};
+    description.native_window = platform.window_handle;
+    description.width = WINDOW_SIZE;
+    description.height = WINDOW_SIZE;
+    description.game_width = FIT_GAME_WIDTH;
+    description.game_height = FIT_GAME_HEIGHT;
+    description.scale_mode = RendererScaleMode::FIT;
+
+    bool started = renderer_init(renderer, description);
+    test_check(run, started, "the renderer starts in FIT mode");
+    if (!started)
+    {
+        return;
+    }
+
+    RendererPoint top_left = renderer_window_to_game(*renderer, RendererPoint{ 0.0f, FIT_BAR });
+    RendererPoint bottom_right = renderer_window_to_game(
+        *renderer, RendererPoint{ (float)WINDOW_SIZE, FIT_BAR + FIT_GAME_HEIGHT * FIT_SCALE });
+    test_check(run, top_left.x == 0.0f && top_left.y == 0.0f,
+               "FIT puts the game image's corner at the top of the bars");
+    test_check(run, bottom_right.x == (float)FIT_GAME_WIDTH &&
+                        bottom_right.y == (float)FIT_GAME_HEIGHT,
+               "FIT scales the game image to fill the window's width");
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, RendererRect{ 0, 0, 8, 8 }, RendererColor{ 1, 0, 0 });
+    renderer_end_frame(renderer);
+    test_check(run, !renderer_is_device_lost(*renderer), "FIT frames draw and present");
 }

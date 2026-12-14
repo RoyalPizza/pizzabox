@@ -59,6 +59,10 @@ constexpr DWORD FRAME_WAIT_TIMEOUT_MILLISECONDS = 1000;
 constexpr DXGI_FORMAT BACK_BUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr float COLOR_CHANNEL_MAX = 255.0f;
+constexpr uint32_t CHANNEL_MAX = 255;
+constexpr uint32_t CHANNEL_HALF = 127;
+constexpr uint32_t ALPHA_BYTE = 3;
+constexpr uint32_t PREMULTIPLY_SCRATCH_BYTES = 256 * 1024;
 constexpr uint32_t GREEN_SHIFT = 8;
 constexpr uint32_t BLUE_SHIFT = 16;
 constexpr uint32_t ALPHA_SHIFT = 24;
@@ -104,7 +108,10 @@ struct Directx11View
 
     // 1 while the batch uses MULTIPLY blending, read by the shader footer.
     float multiply_blend;
-    float unused[3];
+
+    // Bit n set: texture slot n of this batch is a SMOOTH texture.
+    uint32_t smooth_slot_mask;
+    float unused[2];
 };
 
 // A shader slot; the generation works like a texture's.
@@ -123,6 +130,9 @@ struct Directx11Texture
 
     // Set for render targets, which can be drawn into.
     ID3D11RenderTargetView* target_view;
+
+    // SMOOTH textures are premultiplied, mipmapped and sampled with filtering.
+    bool smooth;
     int32_t width;
     int32_t height;
     uint32_t generation;
@@ -176,6 +186,7 @@ struct Directx11State
     ID3D11VertexShader* vertex_shader;
     ID3D11InputLayout* input_layout;
     ID3D11SamplerState* sampler;
+    ID3D11SamplerState* smooth_sampler;
     ID3D11BlendState* blend_states[BLEND_MODE_COUNT];
     ID3D11RasterizerState* rasterizer_state;
     ID3D11RasterizerState* scissor_rasterizer_state;
@@ -204,6 +215,7 @@ struct Directx11State
     int32_t game_width;
     int32_t game_height;
     bool has_game_target;
+    RendererScaleMode scale_mode;
     RendererTextureHandle game_texture;
 
     // Where draws go: a render target, or handle 0 for the game image; and its size.
@@ -268,6 +280,10 @@ constexpr D3D_FEATURE_LEVEL FEATURE_LEVELS[] = {
 // The renderer is single-instance: there is one window and one device.
 static Directx11State directx11_state;
 
+// SMOOTH textures are premultiplied through this on the way to the GPU. 16384 pixels is the
+// widest texture D3D11 allows, so a row (64 KB) always fits.
+static uint8_t premultiply_scratch[PREMULTIPLY_SCRATCH_BYTES];
+
 // The quad index pattern, filled once at init and uploaded to an immutable index buffer.
 static uint16_t quad_indices[BATCH_MAX_INDICES];
 
@@ -280,6 +296,9 @@ static Directx11Shader* directx11_find_shader(Directx11State* directx11,
                                               RendererShaderHandle shader);
 static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
+static void directx11_upload_premultiplied(Directx11State* directx11,
+                                           ID3D11Texture2D* texture,
+                                           const RendererTextureDescription& description);
 static bool directx11_create_target_texture(Directx11State* directx11,
                                            int32_t width,
                                            int32_t height,
@@ -329,6 +348,7 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     directx11->height = description.height;
     directx11->vsync = description.vsync;
     directx11->has_game_target = description.game_width > 0 && description.game_height > 0;
+    directx11->scale_mode = description.scale_mode;
     directx11->game_width = description.width;
     directx11->game_height = description.height;
     if (directx11->has_game_target)
@@ -368,6 +388,13 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
         directx11_release_all(directx11);
         renderer->backend = nullptr;
         return false;
+    }
+
+    // FIT scales the game image by any amount, so it is filtered smoothly. It is always opaque,
+    // so its premultiplied and straight colors are the same.
+    if (directx11->has_game_target && directx11->scale_mode == RendererScaleMode::FIT)
+    {
+        directx11_find_texture(directx11, directx11->game_texture)->smooth = true;
     }
 
     log_info("DirectX 11 renderer initialized: game %dx%d%s, tearing %s",
@@ -550,6 +577,7 @@ void renderer_set_render_target(RendererState* renderer, RendererTextureHandle t
     // A fresh screen-space view for the new size; the blend flag belongs to the blend mode.
     Directx11View view = directx11_screen_view(width, height);
     view.multiply_blend = directx11->batch_view.multiply_blend;
+    view.smooth_slot_mask = directx11->batch_view.smooth_slot_mask;
     directx11->batch_view = view;
 
     directx11_bind_pipeline(directx11, directx11_current_target_view(directx11), width, height);
@@ -714,15 +742,24 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
         return {};
     }
 
+    bool smooth = description.filter == RendererTextureFilter::SMOOTH;
+
+    // PIXEL textures are written once and never change. SMOOTH textures get a full mipmap chain,
+    // which the GPU builds, so they must be writable and renderable.
     D3D11_TEXTURE2D_DESC texture_description = {};
     texture_description.Width = (UINT)description.width;
     texture_description.Height = (UINT)description.height;
-    texture_description.MipLevels = 1;
+    texture_description.MipLevels = smooth ? 0 : 1;
     texture_description.ArraySize = 1;
     texture_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     texture_description.SampleDesc.Count = 1;
-    texture_description.Usage = D3D11_USAGE_IMMUTABLE;
+    texture_description.Usage = smooth ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
     texture_description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (smooth)
+    {
+        texture_description.BindFlags |= D3D11_BIND_RENDER_TARGET;
+        texture_description.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    }
 
     D3D11_SUBRESOURCE_DATA initial_data = {};
     initial_data.pSysMem = description.rgba_pixels;
@@ -743,7 +780,7 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 
     Directx11Texture* texture = directx11->textures + slot;
     HRESULT result = directx11->device->CreateTexture2D(&texture_description,
-                                                        &initial_data,
+                                                        smooth ? nullptr : &initial_data,
                                                         &texture->texture);
     if (!directx11_check_result(directx11, result, "CreateTexture2D"))
     {
@@ -759,6 +796,13 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
         return {};
     }
 
+    if (smooth)
+    {
+        directx11_upload_premultiplied(directx11, texture->texture, description);
+        directx11->context->GenerateMips(texture->view);
+    }
+
+    texture->smooth = smooth;
     texture->width = description.width;
     texture->height = description.height;
     if (slot == directx11->texture_count)
@@ -1483,6 +1527,15 @@ static bool directx11_create_states(Directx11State* directx11)
         return false;
     }
 
+    // SMOOTH textures: blended texels and mipmaps.
+    sampler_description.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    result = directx11->device->CreateSamplerState(&sampler_description,
+                                                   &directx11->smooth_sampler);
+    if (!directx11_check_result(directx11, result, "Creating the smooth sampler"))
+    {
+        return false;
+    }
+
     for (uint32_t mode = 0; mode < BLEND_MODE_COUNT; ++mode)
     {
         const Directx11BlendFactors& factors = BLEND_FACTORS[mode];
@@ -1597,6 +1650,45 @@ static bool directx11_create_buffers(Directx11State* directx11)
     return directx11_check_result(directx11, result, "Creating the shader parameter buffer");
 }
 
+// Copies a SMOOTH texture's pixels into its top mip level, each color multiplied by its alpha
+// (so filtering and mipmaps don't pull in the color of see-through texels). Goes through a fixed
+// scratch buffer a band of rows at a time, so nothing is allocated.
+static void directx11_upload_premultiplied(Directx11State* directx11,
+                                           ID3D11Texture2D* texture,
+                                           const RendererTextureDescription& description)
+{
+    uint32_t row_bytes = (uint32_t)description.width * RGBA_BYTES_PER_PIXEL;
+    uint32_t band_rows = (uint32_t)sizeof(premultiply_scratch) / row_bytes;
+    const uint8_t* source = (const uint8_t*)description.rgba_pixels;
+    uint32_t height = (uint32_t)description.height;
+
+    for (uint32_t first_row = 0; first_row < height; first_row += band_rows)
+    {
+        uint32_t rows = height - first_row < band_rows ? height - first_row : band_rows;
+        const uint8_t* band = source + (uint64_t)first_row * row_bytes;
+        uint32_t band_bytes = rows * row_bytes;
+
+        for (uint32_t index = 0; index < band_bytes; index += RGBA_BYTES_PER_PIXEL)
+        {
+            uint32_t alpha = band[index + ALPHA_BYTE];
+            for (uint32_t channel = 0; channel < ALPHA_BYTE; ++channel)
+            {
+                // Rounded: (value * alpha + 127) / 255.
+                uint32_t value = band[index + channel] * alpha + CHANNEL_HALF;
+                premultiply_scratch[index + channel] = (uint8_t)(value / CHANNEL_MAX);
+            }
+            premultiply_scratch[index + ALPHA_BYTE] = (uint8_t)alpha;
+        }
+
+        D3D11_BOX box = {};
+        box.right = (UINT)description.width;
+        box.top = first_row;
+        box.bottom = first_row + rows;
+        box.back = 1;
+        directx11->context->UpdateSubresource(texture, 0, &box, premultiply_scratch, row_bytes, 0);
+    }
+}
+
 // Creates a texture that can be drawn into and drawn from, cleared to transparent, in a free
 // slot of the texture table. Used for render targets and the fixed-resolution game image.
 static bool directx11_create_target_texture(Directx11State* directx11,
@@ -1650,6 +1742,7 @@ static bool directx11_create_target_texture(Directx11State* directx11,
 
     directx11->context->ClearRenderTargetView(texture->target_view, TRANSPARENT_COLOR);
 
+    texture->smooth = false;
     texture->width = width;
     texture->height = height;
     if (slot == directx11->texture_count)
@@ -1696,9 +1789,11 @@ static Directx11View directx11_screen_view(int32_t target_width, int32_t target_
 // Switches the view for quads recorded from now on, flushing if it changes.
 static void directx11_set_view(Directx11State* directx11, const Directx11View& view)
 {
-    // The blend flag belongs to the blend mode, not the view; keep it.
+    // The blend flag belongs to the blend mode and the smooth mask to the batch's textures, not
+    // the view; keep them.
     Directx11View next = view;
     next.multiply_blend = directx11->batch_view.multiply_blend;
+    next.smooth_slot_mask = directx11->batch_view.smooth_slot_mask;
 
     if (memcmp(&next, &directx11->batch_view, sizeof(next)) == 0)
     {
@@ -1757,7 +1852,11 @@ static void directx11_get_game_placement(const Directx11State* directx11,
     float fit_y = (float)directx11->height / (float)directx11->game_height;
     float fit = fit_x < fit_y ? fit_x : fit_y;
     float whole = floorf(fit);
-    *scale = whole >= 1.0f ? whole : fit;
+    *scale = fit;
+    if (directx11->scale_mode == RendererScaleMode::INTEGER && whole >= 1.0f)
+    {
+        *scale = whole;
+    }
 
     *x = floorf(((float)directx11->width - (float)directx11->game_width * *scale) * HALF);
     *y = floorf(((float)directx11->height - (float)directx11->game_height * *scale) * HALF);
@@ -1939,7 +2038,8 @@ static void directx11_bind_pipeline(Directx11State* directx11,
     context->VSSetConstantBuffers(0, 1, &directx11->view_buffer);
     context->PSSetConstantBuffers(0, 1, &directx11->view_buffer);
     context->PSSetConstantBuffers(1, 1, &directx11->parameter_buffer);
-    context->PSSetSamplers(0, 1, &directx11->sampler);
+    ID3D11SamplerState* samplers[] = { directx11->sampler, directx11->smooth_sampler };
+    context->PSSetSamplers(0, ARRAYSIZE(samplers), samplers);
     context->RSSetState(directx11->rasterizer_state);
     context->RSSetViewports(1, &viewport);
     // The game texture is drawn from and drawn into in turn; unbind it as an input first.
@@ -2095,6 +2195,18 @@ static void directx11_flush(Directx11State* directx11)
         shader = directx11->shaders + DEFAULT_SHADER_SLOT;
     }
 
+    uint32_t smooth_slot_mask = 0;
+    for (uint32_t slot = 0; slot < texture_count; ++slot)
+    {
+        RendererTextureHandle texture = { directx11->batch_textures[slot] };
+        const Directx11Texture* entry = directx11_find_texture(directx11, texture);
+        if (entry && entry->smooth)
+        {
+            smooth_slot_mask |= 1u << slot;
+        }
+    }
+    directx11->batch_view.smooth_slot_mask = smooth_slot_mask;
+
     // Drawing with another batch's view or parameters would be wrong; drop the batch instead.
     bool uploaded = directx11_upload_constants(directx11, directx11->view_buffer,
                                                &directx11->batch_view, &directx11->uploaded_view,
@@ -2235,6 +2347,7 @@ static void directx11_release_all(Directx11State* directx11)
     {
         directx11_release((IUnknown**)&blend_state);
     }
+    directx11_release((IUnknown**)&directx11->smooth_sampler);
     directx11_release((IUnknown**)&directx11->sampler);
     directx11_release((IUnknown**)&directx11->input_layout);
     for (uint32_t index = directx11->shader_count; index > 0; --index)

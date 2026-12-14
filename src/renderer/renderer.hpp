@@ -9,10 +9,33 @@
 // few draws as possible. Quads are drawn in the order they were recorded.
 //
 // Everything is in pixels, y pointing down. The game draws at its game resolution (a fixed size
-// such as 320x180, or the window size); the renderer scales that up to the window by the largest
-// whole number that fits and fills the rest with black bars. Each frame starts in screen space,
+// such as 320x180, or the window size); the renderer scales that up to the window (by whole
+// numbers for pixel art, or any amount with RendererScaleMode::FIT) and fills the rest with black
+// bars. Each frame starts in screen space,
 // where (0, 0) is the top-left game pixel. renderer_set_camera switches to world pixels seen
 // through a camera; renderer_set_screen_space switches back, e.g. for UI.
+
+// How a fixed game resolution is fitted into the window.
+enum class RendererScaleMode
+{
+    // The largest whole-number scale that fits, black bars around it: crisp pixel art.
+    INTEGER,
+
+    // Any scale that fits, keeping the aspect ratio, smoothly filtered: HD art.
+    FIT,
+};
+
+// How a texture looks when it is drawn bigger, smaller or rotated.
+enum class RendererTextureFilter
+{
+    // Nearest texel, no blending between texels: crisp pixel art. No extra memory.
+    PIXEL,
+
+    // Blends neighbouring texels and uses mipmaps when drawn small: HD art. The texture is
+    // stored premultiplied (so transparent edges don't fringe) and takes a third more memory;
+    // drawing it works exactly like a PIXEL texture.
+    SMOOTH,
+};
 
 struct RendererDescription
 {
@@ -26,6 +49,7 @@ struct RendererDescription
     // The fixed resolution the game draws at. 0 draws at the window size instead.
     int32_t game_width;
     int32_t game_height;
+    RendererScaleMode scale_mode = RendererScaleMode::INTEGER;
 };
 
 struct RendererState
@@ -60,6 +84,7 @@ struct RendererTextureDescription
     int32_t width;
     int32_t height;
     const void* rgba_pixels;
+    RendererTextureFilter filter = RendererTextureFilter::PIXEL;
 };
 
 struct RendererColor

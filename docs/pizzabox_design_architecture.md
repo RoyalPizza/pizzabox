@@ -59,7 +59,8 @@ GameState (contains all systems)
 - Render targets (`renderer_create_render_target` / `renderer_set_render_target` / `renderer_clear`): textures the game draws into and then draws like any texture (minimaps, full-screen effects, lighting). Camera and scissor work in the target's pixels. Contents drawn see-through come out premultiplied; draw them with the PREMULTIPLIED_ALPHA blend mode.
 - Scissor (`renderer_set_scissor` / `renderer_clear_scissor`): cuts drawing to a rectangle in game pixels (screen space, unaffected by the camera), for scrolling lists and text boxes. A change starts a new batch.
 - Units are pixels only, like Godot 2D: no world units or pixels-per-unit. y points down; (0, 0) is the top-left.
-- Fixed game resolution (e.g. 640x360): drawn into an offscreen texture and scaled to the window by the largest whole number that fits, with black bars. 0 means draw at the window size.
+- Fixed game resolution (e.g. 640x360): drawn into an offscreen texture and scaled to the window, with black bars. `scale_mode` INTEGER (default: largest whole number, crisp) or FIT (any scale, smoothly filtered, for HD art). 0 means draw at the window size.
+- Texture filter per texture: PIXEL (default: nearest texel, no extra memory) or SMOOTH (filtered, mipmapped, stored premultiplied so see-through edges don't fringe; sampled back as straight alpha, so drawing, blending and custom shaders work the same). Both kinds batch together.
 - Camera (`renderer_set_camera`): x, y is the world pixel at the center of the view, zoom scales it (whole numbers keep pixel art even). `renderer_set_screen_space` for UI. Camera math (world/game conversion, visible rect for culling) is in `renderer/camera.hpp`; culling itself is the game's job.
 - Camera (orthographic).
 

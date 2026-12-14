@@ -55,6 +55,7 @@ enum class BenchmarkScene
     SPRITES_MIXED_TEXTURES,
     SPRITES_SHADER_SWITCHES,
     SPRITES_ROTATED,
+    SPRITES_SMOOTH,
     TEXT,
 };
 
@@ -79,6 +80,7 @@ constexpr BenchmarkCase BENCHMARK_CASES[] = {
     { "sprites 100k, 1 texture", BenchmarkScene::SPRITES_ONE_TEXTURE, 100000 },
     { "sprites 10k, 3 textures mixed", BenchmarkScene::SPRITES_MIXED_TEXTURES, 10000 },
     { "sprites 10k, rotated+flipped", BenchmarkScene::SPRITES_ROTATED, 10000 },
+    { "sprites 100k, SMOOTH rotated", BenchmarkScene::SPRITES_SMOOTH, 100000 },
     { "sprites 100k, rotated+flipped", BenchmarkScene::SPRITES_ROTATED, 100000 },
     { "sprites 10k, shader every 100", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 100 },
     { "sprites 10k, shader every 10", BenchmarkScene::SPRITES_SHADER_SWITCHES, 10000, 10 },
@@ -102,10 +104,13 @@ struct BenchmarkAssets
 {
     Font font;
     RendererTextureHandle textures[TEXTURE_COUNT];
+    RendererTextureHandle smooth_texture;
     RendererShaderHandle swap_shader;
 };
 
-static bool benchmark_create_textures(RendererState* renderer, RendererTextureHandle* textures);
+static bool benchmark_create_textures(RendererState* renderer,
+                                      RendererTextureHandle* textures,
+                                      RendererTextureHandle* smooth_texture);
 static void benchmark_draw_scene(RendererState* renderer,
                                  const BenchmarkAssets& assets,
                                  const BenchmarkCase& benchmark_case,
@@ -147,7 +152,7 @@ int main()
     }
 
     BenchmarkAssets assets = {};
-    if (!benchmark_create_textures(&renderer, assets.textures))
+    if (!benchmark_create_textures(&renderer, assets.textures, &assets.smooth_texture))
     {
         renderer_shutdown(&renderer);
         platform_shutdown(&platform);
@@ -194,7 +199,9 @@ int main()
     return exit_code;
 }
 
-static bool benchmark_create_textures(RendererState* renderer, RendererTextureHandle* textures)
+static bool benchmark_create_textures(RendererState* renderer,
+                                      RendererTextureHandle* textures,
+                                      RendererTextureHandle* smooth_texture)
 {
     constexpr RendererColor TEXTURE_TINTS[TEXTURE_COUNT] = {
         { 1.0f, 0.3f, 0.3f },
@@ -233,6 +240,18 @@ static bool benchmark_create_textures(RendererState* renderer, RendererTextureHa
         {
             log_error("Benchmark texture %u could not be created", texture_index);
             return false;
+        }
+
+        // The last checkerboard again, smooth, for the SMOOTH case.
+        if (texture_index == TEXTURE_COUNT - 1)
+        {
+            description.filter = RendererTextureFilter::SMOOTH;
+            *smooth_texture = renderer_create_texture(renderer, description);
+            if (smooth_texture->value == 0)
+            {
+                log_error("The smooth benchmark texture could not be created");
+                return false;
+            }
         }
     }
 
@@ -293,6 +312,17 @@ static void benchmark_draw_scene(RendererState* renderer,
                 sprite.rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
                 sprite.rotation = (float)(index + frame) * ROTATION_STEP;
                 sprite.flip_x = (index % 2) == 1;
+                renderer_draw_sprite(renderer, sprite);
+            }
+            break;
+
+        case BenchmarkScene::SPRITES_SMOOTH:
+            for (uint32_t index = 0; index < benchmark_case.count; ++index)
+            {
+                RendererSprite sprite = {};
+                sprite.texture = assets.smooth_texture;
+                sprite.rect = benchmark_scatter_rect(index, frame, SPRITE_SIZE);
+                sprite.rotation = (float)(index + frame) * ROTATION_STEP;
                 renderer_draw_sprite(renderer, sprite);
             }
             break;
