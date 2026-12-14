@@ -183,7 +183,11 @@ Missing features:
     with vsync off runs at about 2290 fps and uses 42% of one CPU core (2% of a 20-core CPU); the
     loop mostly waits on the GPU. The cost is GPU power and heat drawing frames never shown.
     Would need the high-resolution timer, since `Sleep` is 15 ms coarse. **Reconsider later.**
-14. **Window icon.** **To build.** Clipboard and dropped files: dropped (a game, not an app).
+14. **Window icon.** **Done:** icon resource 1 from `resources/pizzabox.rc` (`rc` in `build.bat`,
+    linked into the game and the tests), big and small sizes for the taskbar and title bar;
+    Windows' default if an exe has none. `resources/icon.ico` is a placeholder pizza slice
+    (16-256 px) to replace with real art. Test: the window has the exe's icon (199 checks).
+    Clipboard and dropped files: dropped (a game, not an app).
 15. **Two update loops, like Unity and Godot.** **Done.** `game_update(game, delta_seconds)` runs
     once per frame (most game code: input, movement, camera, UI, animation);
     `game_fixed_update(game)` runs at a fixed 60 Hz (physics), before the frame's update, as in

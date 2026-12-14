@@ -18,6 +18,10 @@ constexpr const wchar_t* WIN32_WINDOW_CLASS_NAME = L"pizzabox_window_class";
 constexpr DWORD WIN32_WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 constexpr DWORD WIN32_WINDOW_EX_STYLE = 0;
 
+// The game's icon is icon resource 1 in its exe (resources/pizzabox.rc). Without one, Windows
+// shows its default.
+constexpr WORD WIN32_ICON_RESOURCE_ID = 1;
+
 // Keys are read by scan code, which names the physical key whatever the layout. A key message
 // carries it in lparam bits 16-23, and bit 24 marks the "extended" keys (E0 prefix) that share
 // a code with another key: the arrows with the numpad, right Ctrl with left Ctrl, and so on.
@@ -186,15 +190,34 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     platform->width = description.width;
     platform->height = description.height;
 
-    WNDCLASSW window_class = {};
+    // Icons loaded with LR_SHARED belong to the system: never destroyed. The big one is picked
+    // at the system's icon size, the small one (title bar) at the small icon size.
+    HINSTANCE instance = (HINSTANCE)platform->instance_handle;
+    const wchar_t* icon_name = MAKEINTRESOURCEW(WIN32_ICON_RESOURCE_ID);
+    HICON big_icon = (HICON)LoadImageW(instance, icon_name, IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXICON),
+                                       GetSystemMetrics(SM_CYICON), LR_SHARED);
+    HICON small_icon = (HICON)LoadImageW(instance, icon_name, IMAGE_ICON,
+                                         GetSystemMetrics(SM_CXSMICON),
+                                         GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    if (!big_icon || !small_icon)
+    {
+        log_info("The exe has no icon resource %u; using Windows' default icon",
+                 (uint32_t)WIN32_ICON_RESOURCE_ID);
+    }
+
+    WNDCLASSEXW window_class = {};
+    window_class.cbSize = sizeof(window_class);
     window_class.lpfnWndProc = win32_window_proc;
-    window_class.hInstance = (HINSTANCE)platform->instance_handle;
+    window_class.hInstance = instance;
+    window_class.hIcon = big_icon;
+    window_class.hIconSm = small_icon;
     window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     window_class.lpszClassName = WIN32_WINDOW_CLASS_NAME;
 
-    if (!RegisterClassW(&window_class))
+    if (!RegisterClassExW(&window_class))
     {
-        log_error("RegisterClassW failed");
+        log_error("RegisterClassExW failed");
         return false;
     }
 

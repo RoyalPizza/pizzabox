@@ -1,0 +1,4 @@
+// The game icon (window title bar, taskbar, alt-tab, the exe in Explorer). The platform layer
+// loads icon resource 1 (WIN32_ICON_RESOURCE_ID in platform_win32.cpp). Replace icon.ico with the
+// game's own; it can hold several sizes (16 to 256 pixels).
+1 ICON "resources\\icon.ico"

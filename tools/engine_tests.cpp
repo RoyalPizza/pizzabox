@@ -195,6 +195,7 @@ static void test_window_focus(TestRun* run, PlatformState* platform);
 static void test_keys(TestRun* run, PlatformState* platform);
 static void test_text_input(TestRun* run, PlatformState* platform);
 static void test_cursor(TestRun* run, PlatformState* platform);
+static void test_window_icon(TestRun* run, const PlatformState& platform);
 static bool test_cursor_clip_is_window(HWND window);
 static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
                           bool down);
@@ -301,6 +302,7 @@ int main()
     test_keys(&run, &platform);
     test_text_input(&run, &platform);
     test_cursor(&run, &platform);
+    test_window_icon(&run, platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -683,6 +685,19 @@ static bool test_cursor_clip_is_window(HWND window)
     GetClipCursor(&clip);
     return clip.left == area.left && clip.top == area.top && clip.right == area.right &&
            clip.bottom == area.bottom;
+}
+
+// The window uses the icon linked into the exe (the tests link the game's), big and small.
+static void test_window_icon(TestRun* run, const PlatformState& platform)
+{
+    HWND window = (HWND)platform.window_handle;
+    HICON big_icon = (HICON)GetClassLongPtrW(window, GCLP_HICON);
+    HICON small_icon = (HICON)GetClassLongPtrW(window, GCLP_HICONSM);
+    HICON default_icon = LoadIconW(nullptr, IDI_APPLICATION);
+    test_check(run, big_icon != nullptr && big_icon != default_icon,
+               "the window has the exe's icon");
+    test_check(run, small_icon != nullptr && small_icon != big_icon,
+               "the window has a small icon of its own size");
 }
 
 // Sends a key message as Windows would for that key.
