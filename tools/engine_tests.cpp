@@ -81,6 +81,18 @@ constexpr uint16_t TEST_WAV_EXTENSIBLE = 0xfffe;
 // pack must give its memory back.
 constexpr uint32_t TEST_FUZZ_ROUNDS = 600;
 constexpr uint32_t TEST_FUZZ_MAX_DAMAGE = 6;
+
+// Renderer misuse: more reuses of one slot than a 16-bit generation holds, handles the game never
+// got (the renderer's own textures), sizes that overflow, values that aren't enum members, NaN,
+// and a window size the GPU refuses (which stops the renderer).
+// The first handle is destroyed (+1) and the slot then reused this many times: with a 16-bit
+// generation the next texture there would get the first handle's generation back.
+constexpr uint32_t TEST_STALE_ROUNDS = 65535;
+constexpr uint32_t TEST_GUESSED_HANDLES = 32;
+constexpr int32_t TEST_REFUSED_WINDOW = 100000;
+constexpr uint32_t TEST_NOT_A_BLEND_MODE = 7;
+constexpr int32_t TEST_FIXED_GAME_WIDTH = 32;
+constexpr int32_t TEST_FIXED_GAME_HEIGHT = 24;
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -285,6 +297,9 @@ static void test_resource_packs(TestRun* run, RendererState* renderer);
 static void test_ppm_textures(TestRun* run, RendererState* renderer);
 static void test_wav_parsing(TestRun* run);
 static void test_fuzz_parsers(TestRun* run, RendererState* renderer);
+static void test_renderer_misuse(TestRun* run, RendererState* renderer,
+                                 const PlatformState& platform);
+static bool test_red_rect_shows(RendererState* renderer);
 static bool test_write_file(const char* path, const void* data, uint64_t size);
 static uint32_t test_pack_begin(uint8_t* pack, uint32_t entry_count);
 static uint32_t test_pack_add(uint8_t* pack, uint32_t size, ResourceType type, const char* path,
@@ -405,6 +420,7 @@ int main()
     test_fit_scaling(&run, &renderer, platform);
     test_anti_aliasing(&run, &renderer, platform);
     test_gamma_correct(&run, &renderer, platform);
+    test_renderer_misuse(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
     test_arena_edges(&run);
@@ -1037,6 +1053,131 @@ static bool test_ppm_fails_cleanly(ResourceManager* manager, const char* text)
     test_write_file(TEST_BAD_PPM_PATH, text, strlen(text));
     RendererTextureHandle texture = resource_manager_load_texture(manager, TEST_BAD_PPM_PATH);
     return texture.value == 0 && manager->arena->used == used;
+}
+
+// Misuse a game could make by mistake or with bad data: nothing may crash, hang or corrupt
+// another texture. Leaves a plain renderer running.
+static void test_renderer_misuse(TestRun* run, RendererState* renderer,
+                                 const PlatformState& platform)
+{
+    if (!test_restart_renderer(renderer, platform, 1))
+    {
+        test_check(run, false, "the renderer restarts for the misuse tests");
+        return;
+    }
+
+    // A slot reused as often as 16 bits count: the very first handle must stay dead.
+    RendererTextureHandle first = test_create_texture(renderer);
+    renderer_destroy_texture(renderer, first);
+    RendererTextureHandle latest = {};
+    for (uint32_t round = 0; round < TEST_STALE_ROUNDS; ++round)
+    {
+        latest = test_create_texture(renderer);
+        renderer_destroy_texture(renderer, latest);
+    }
+    latest = test_create_texture(renderer);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, first, RendererRect{ 0, 0, 1, 1 });
+    renderer_end_frame(renderer);
+    test_check(run, latest.value != 0 && renderer_get_frame_stats(*renderer).quads == 0,
+               "a handle stays dead after its slot's generation passes 16 bits");
+    renderer_destroy_texture(renderer, latest);
+
+    log_info("The next errors are expected: the tests misuse the renderer on purpose");
+    for (uint32_t slot = 1; slot <= TEST_GUESSED_HANDLES; ++slot)
+    {
+        renderer_destroy_texture(renderer, RendererTextureHandle{ slot });
+    }
+    test_check(run, test_red_rect_shows(renderer),
+               "guessing the white texture's handle can't destroy it");
+
+    RendererTextureDescription description = { 2, 2, nullptr };
+    uint32_t four_pixels[4] = { RED_PIXEL, RED_PIXEL, RED_PIXEL, RED_PIXEL };
+    description.pixels = four_pixels;
+    description.updatable = true;
+    RendererTextureHandle plain = renderer_create_texture(renderer, description);
+    description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle smooth = renderer_create_texture(renderer, description);
+    test_check(run, !renderer_update_texture(renderer, plain, 1, 0, INT32_MAX, 1, four_pixels) &&
+                    !renderer_update_texture(renderer, smooth, 1, 0, INT32_MAX, 1, four_pixels) &&
+                    !renderer_update_texture(renderer, smooth, 0, 1, 1, INT32_MAX, four_pixels),
+               "an update region that overflows is refused (it used to hang)");
+    test_check(run, renderer_update_texture(renderer, smooth, 1, 1, 1, 1, four_pixels),
+               "the last pixel can still be updated");
+    renderer_destroy_texture(renderer, smooth);
+    renderer_destroy_texture(renderer, plain);
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_blend_mode(renderer, (RendererBlendMode)TEST_NOT_A_BLEND_MODE);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
+               "a blend mode that isn't one is refused and drawing goes on");
+
+    float nan = NAN;
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_scissor(renderer, RendererRect{ nan, nan, nan, nan });
+    renderer_clear_scissor(renderer);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, nan, 0 });
+    renderer_draw_rect(renderer, RendererRect{ nan, 0, nan, 1 }, RendererColor{ 1, 1, 1 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
+               "NaN in a scissor, a color or a rect draws nothing wrong (a NaN channel is 0)");
+
+    // With a fixed game size, the game image is one of the renderer's own textures too.
+    renderer_shutdown(renderer);
+    RendererDescription fixed = {};
+    fixed.native_window = platform.window_handle;
+    fixed.width = WINDOW_SIZE;
+    fixed.height = WINDOW_SIZE;
+    fixed.game_width = TEST_FIXED_GAME_WIDTH;
+    fixed.game_height = TEST_FIXED_GAME_HEIGHT;
+    bool started = renderer_init(renderer, fixed);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    for (uint32_t slot = 1; slot <= TEST_GUESSED_HANDLES; ++slot)
+    {
+        renderer_set_render_target(renderer, RendererTextureHandle{ slot });
+        renderer_draw_texture(renderer, RendererTextureHandle{ slot }, test_square(1, 1));
+        renderer_destroy_texture(renderer, RendererTextureHandle{ slot });
+    }
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_draw_rect(renderer, RendererRect{ 0, 0, 4, 4 }, RendererColor{ 1, 0, 0 });
+    std::array<uint8_t, TEST_FIXED_GAME_WIDTH * TEST_FIXED_GAME_HEIGHT * 4> small = {};
+    int32_t width = 0;
+    int32_t height = 0;
+    captured = renderer_capture_frame(renderer, small.data(), small.size(), &width, &height);
+    renderer_end_frame(renderer);
+    test_check(run, started && captured && small[0] == CHANNEL_MAX && small[1] == 0,
+               "guessed handles can't draw into, draw from or destroy the game image");
+
+    // A size the GPU refuses: the renderer stops cleanly, and every call is safe afterwards.
+    bool resized = renderer_resize(renderer, TEST_REFUSED_WINDOW, TEST_REFUSED_WINDOW);
+    test_check(run, !resized && renderer_is_device_lost(*renderer),
+               "a window size the GPU refuses stops the renderer");
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_clear(renderer, RendererColor{ 1, 0, 0 });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    captured = renderer_capture_frame(renderer, small.data(), small.size(), &width, &height);
+    renderer_end_frame(renderer);
+    renderer_wait_for_frame(renderer);
+    test_check(run, !captured && !renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE),
+               "a stopped renderer draws nothing, captures nothing and can't resize");
+
+    test_check(run, test_restart_renderer(renderer, platform, 1),
+               "a stopped renderer can be started again");
+}
+
+// Draws a red square at the top-left and returns whether it shows.
+static bool test_red_rect_shows(RendererState* renderer)
+{
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    return captured && test_square_is(pixels.data(), 0, 0, TestColor{ CHANNEL_MAX, 0, 0 });
 }
 
 // The per-frame update moves frame time only; the fixed update moves physics only, one whole
@@ -3084,6 +3225,7 @@ static void test_compressed_textures(TestRun* run, RendererState* renderer)
 
     RendererTextureDescription bc1_description = { BLOCK_PIXELS, BLOCK_PIXELS, BC1_RED_BLOCK };
     bc1_description.format = RendererTextureFormat::BC1;
+    bc1_description.pixels_size = sizeof(BC1_RED_BLOCK);
     RendererTextureHandle bc1 = renderer_create_texture(renderer, bc1_description);
 
     // Two BC7 levels: red at 4x4, green at 2x2 (still one block).
@@ -3094,6 +3236,7 @@ static void test_compressed_textures(TestRun* run, RendererState* renderer)
     bc7_description.format = RendererTextureFormat::BC7;
     bc7_description.filter = RendererTextureFilter::SMOOTH;
     bc7_description.mip_levels = 2;
+    bc7_description.pixels_size = sizeof(bc7_levels);
     RendererTextureHandle bc7 = renderer_create_texture(renderer, bc7_description);
     test_check(run, bc1.value != 0 && bc7.value != 0, "BC1 and BC7 textures create");
 
@@ -3130,6 +3273,19 @@ static void test_compressed_textures(TestRun* run, RendererState* renderer)
                         renderer_create_texture(renderer, changing).value == 0 &&
                         renderer_create_texture(renderer, plain_levels).value == 0,
                "bad compressed textures are refused");
+
+    // The data must be exactly what the size, format and levels need: a BC1 block called BC7
+    // (half the bytes), more levels than given, or no size at all.
+    RendererTextureDescription mislabeled = bc1_description;
+    mislabeled.format = RendererTextureFormat::BC7;
+    RendererTextureDescription too_many_levels = bc7_description;
+    too_many_levels.mip_levels = 3;
+    RendererTextureDescription no_size = bc1_description;
+    no_size.pixels_size = 0;
+    test_check(run, renderer_create_texture(renderer, mislabeled).value == 0 &&
+                        renderer_create_texture(renderer, too_many_levels).value == 0 &&
+                        renderer_create_texture(renderer, no_size).value == 0,
+               "compressed data of the wrong size is refused instead of read past");
 
     renderer_destroy_texture(renderer, bc7);
     renderer_destroy_texture(renderer, bc1);

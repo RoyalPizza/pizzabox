@@ -31,9 +31,13 @@ constexpr uint32_t DEFAULT_SHADER_SLOT = 0;
 // A texture handle's value is (generation << HANDLE_GENERATION_SHIFT) | (slot + 1).
 // A shader handle's value is (generation << HANDLE_GENERATION_SHIFT) | slot, slot 0 being the
 // default shader.
-constexpr uint32_t HANDLE_GENERATION_SHIFT = 16;
+// 9 bits of slot leave 23 of generation: a slot can be reused about 8 million times. One that
+// would wrap is retired instead, so an old handle can never become valid again.
+constexpr uint32_t HANDLE_GENERATION_SHIFT = 9;
 constexpr uint32_t HANDLE_SLOT_MASK = (1u << HANDLE_GENERATION_SHIFT) - 1;
-constexpr uint32_t HANDLE_GENERATION_MASK = 0xffff;
+// While the window is occluded the loop sleeps about a 60 Hz frame instead of drawing unseen.
+constexpr DWORD OCCLUDED_SLEEP_MILLISECONDS = 16;
+constexpr uint32_t HANDLE_GENERATION_MAX = (1u << (32 - HANDLE_GENERATION_SHIFT)) - 1;
 static_assert(DIRECTX11_MAX_TEXTURES < HANDLE_SLOT_MASK, "texture slots must fit the handle");
 static_assert(DIRECTX11_MAX_SHADERS < HANDLE_SLOT_MASK, "shader slots must fit the handle");
 // The shader header declares textures[8] and switches over 8 slots; change both together.
@@ -142,6 +146,7 @@ struct Directx11Shader
 {
     ID3D11PixelShader* shader;
     uint32_t generation;
+    bool retired;
 };
 
 // A texture slot. The generation counts how often the slot was reused, so handles to an older
@@ -160,6 +165,11 @@ struct Directx11Texture
     int32_t width;
     int32_t height;
     uint32_t generation;
+    bool retired;
+
+    // The engine's own textures (the white texture, the game image): the game can't destroy
+    // them or draw into them.
+    bool internal;
 };
 
 struct Directx11BlendFactors
@@ -269,6 +279,9 @@ struct Directx11State
     bool exclusive_active;
     bool warned_exclusive;
 
+    // The last present showed nothing (the window is covered): the next wait sleeps instead.
+    bool last_present_occluded;
+
     // Set when mapping the vertex buffer fails; draws are dropped until the next frame instead
     // of retrying (and logging) once per quad.
     bool batch_map_failed;
@@ -336,6 +349,10 @@ static bool directx11_create_device(Directx11State* directx11);
 static bool directx11_create_swap_chain(Directx11State* directx11, HWND window);
 static bool directx11_resize_swap_chain(Directx11State* directx11, int32_t width, int32_t height);
 static void directx11_update_fullscreen(Directx11State* directx11);
+static void directx11_set_fullscreen(Directx11State* directx11, bool exclusive);
+static void directx11_fail(Directx11State* directx11, const char* what);
+static void directx11_next_generation(uint32_t* generation, bool* retired);
+static bool directx11_is_game_image(const Directx11State* directx11, uint32_t texture_value);
 static bool directx11_create_render_target(Directx11State* directx11);
 static bool directx11_create_shaders(Directx11State* directx11);
 static Directx11Shader* directx11_find_shader(Directx11State* directx11,
@@ -448,6 +465,11 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     white.height = 1;
     white.pixels = &WHITE_PIXEL;
     directx11->white_texture = renderer_create_texture(renderer, white);
+    Directx11Texture* white_entry = directx11_find_texture(directx11, directx11->white_texture);
+    if (white_entry)
+    {
+        white_entry->internal = true;
+    }
     if (directx11->white_texture.value == 0 ||
         (directx11->has_game_target && !directx11_create_game_image(directx11)))
     {
@@ -473,12 +495,23 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height)
         return true;
     }
 
+    if (directx11->device_lost)
+    {
+        return false;
+    }
+
     if (width == directx11->width && height == directx11->height)
     {
         return true;
     }
 
-    return directx11_resize_swap_chain(directx11, width, height);
+    if (!directx11_resize_swap_chain(directx11, width, height))
+    {
+        directx11_fail(directx11, "Resizing to the window");
+        return false;
+    }
+
+    return true;
 }
 
 void renderer_set_vsync(RendererState* renderer, bool vsync)
@@ -492,6 +525,13 @@ void renderer_set_exclusive_fullscreen(RendererState* renderer, bool exclusive)
     Directx11State* directx11 = (Directx11State*)renderer->backend;
     directx11->exclusive_wanted = exclusive;
     directx11->warned_exclusive = false;
+
+    // Leaving happens now, so DXGI puts its saved window back before the platform restores the
+    // windowed place and size. Entering waits for begin_frame and the window being in front.
+    if (!exclusive && directx11->exclusive_active && !directx11->device_lost)
+    {
+        directx11_set_fullscreen(directx11, false);
+    }
 }
 
 bool renderer_is_exclusive_fullscreen(const RendererState& renderer)
@@ -503,6 +543,13 @@ bool renderer_is_exclusive_fullscreen(const RendererState& renderer)
 void renderer_wait_for_frame(RendererState* renderer)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (directx11->last_present_occluded && !directx11->device_lost)
+    {
+        directx11->last_present_occluded = false;
+        Sleep(OCCLUDED_SLEEP_MILLISECONDS);
+        return;
+    }
 
     if (!directx11->presented_since_wait || directx11->device_lost)
     {
@@ -536,6 +583,11 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     };
 
     directx11_update_fullscreen(directx11);
+    if (directx11->device_lost)
+    {
+        return;
+    }
+
     directx11_read_gpu_timers(directx11);
 
     Directx11GpuTimer* timer = &directx11->gpu_timers[directx11->gpu_timer_frame];
@@ -567,6 +619,11 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+    if ((uint32_t)mode >= BLEND_MODE_COUNT)
+    {
+        log_error("renderer_set_blend_mode: %u is not a blend mode", (uint32_t)mode);
+        return;
+    }
 
     if (mode == directx11->batch_blend_mode)
     {
@@ -602,13 +659,17 @@ RendererTextureHandle renderer_create_render_target(RendererState* renderer,
 void renderer_set_render_target(RendererState* renderer, RendererTextureHandle target)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+    if (directx11->device_lost)
+    {
+        return;
+    }
 
     int32_t width = directx11->game_width;
     int32_t height = directx11->game_height;
     if (target.value != 0)
     {
         const Directx11Texture* entry = directx11_find_texture(directx11, target);
-        if (!entry || !entry->target_view)
+        if (!entry || !entry->target_view || entry->internal)
         {
             log_error("renderer_set_render_target: not a live render target");
             return;
@@ -637,6 +698,11 @@ void renderer_set_render_target(RendererState* renderer, RendererTextureHandle t
 void renderer_clear(RendererState* renderer, RendererColor color)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+    if (directx11->device_lost)
+    {
+        return;
+    }
+
     float rgba[] = { color.red, color.green, color.blue, color.alpha };
     directx11_linear_clear_color(directx11, rgba);
 
@@ -831,7 +897,8 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 
     // Reuse a freed slot before growing the table.
     uint32_t slot = 0;
-    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    while (slot < directx11->texture_count &&
+           (directx11->textures[slot].view || directx11->textures[slot].retired))
     {
         slot += 1;
     }
@@ -894,7 +961,8 @@ RendererShaderHandle renderer_create_shader(RendererState* renderer,
 
     // Reuse a freed slot before growing the table; slot 0 is the default shader.
     uint32_t slot = DEFAULT_SHADER_SLOT + 1;
-    while (slot < directx11->shader_count && directx11->shaders[slot].shader)
+    while (slot < directx11->shader_count &&
+           (directx11->shaders[slot].shader || directx11->shaders[slot].retired))
     {
         slot += 1;
     }
@@ -949,7 +1017,7 @@ void renderer_destroy_shader(RendererState* renderer, RendererShaderHandle shade
     }
 
     directx11_release((IUnknown**)&entry->shader);
-    entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
+    directx11_next_generation(&entry->generation, &entry->retired);
 }
 
 void renderer_set_shader(RendererState* renderer, RendererShaderHandle shader)
@@ -1166,8 +1234,10 @@ bool renderer_update_texture(RendererState* renderer,
         return false;
     }
 
-    bool inside = x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= entry->width &&
-                  y + height <= entry->height;
+    // Compared without adding, so a huge width can't wrap past the check.
+    bool inside = x >= 0 && y >= 0 && width > 0 && height > 0 && x <= entry->width &&
+                  y <= entry->height && width <= entry->width - x &&
+                  height <= entry->height - y;
     if (!inside || !rgba_pixels)
     {
         log_error("renderer_update_texture: region %d,%d %dx%d is outside the %dx%d texture",
@@ -1206,6 +1276,12 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
         return;
     }
 
+    if (entry->internal)
+    {
+        log_error("renderer_destroy_texture: the renderer's own textures can't be destroyed");
+        return;
+    }
+
     // Drawing into it stops; later draws go to the game image.
     if (texture.value == directx11->current_target.value)
     {
@@ -1235,7 +1311,7 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
     directx11_release((IUnknown**)&entry->target_view);
     directx11_release((IUnknown**)&entry->view);
     directx11_release((IUnknown**)&entry->texture);
-    entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
+    directx11_next_generation(&entry->generation, &entry->retired);
 }
 
 void renderer_draw_texture(RendererState* renderer,
@@ -1310,6 +1386,13 @@ bool renderer_capture_frame(RendererState* renderer,
                             int32_t* height)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+    *width = 0;
+    *height = 0;
+    if (directx11->device_lost)
+    {
+        return false;
+    }
+
     directx11_flush(directx11);
 
     *width = directx11->game_width;
@@ -1328,7 +1411,14 @@ bool renderer_capture_frame(RendererState* renderer,
     if (directx11->has_game_target)
     {
         directx11_resolve_game_image(directx11);
-        back_buffer = directx11_find_texture(directx11, directx11->game_texture)->texture;
+        Directx11Texture* game_entry = directx11_find_texture(directx11, directx11->game_texture);
+        if (!game_entry)
+        {
+            log_error("There is no game image to capture");
+            return false;
+        }
+
+        back_buffer = game_entry->texture;
         back_buffer->AddRef();
     }
     else
@@ -1383,6 +1473,12 @@ bool renderer_capture_frame(RendererState* renderer,
 void renderer_end_frame(RendererState* renderer)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
+    if (directx11->device_lost)
+    {
+        directx11->last_frame_stats = {};
+        directx11->frame_stats = {};
+        return;
+    }
 
     directx11_flush(directx11);
 
@@ -1423,9 +1519,11 @@ void renderer_end_frame(RendererState* renderer)
         flags = DXGI_PRESENT_ALLOW_TEARING;
     }
 
-    // Only a present that queued a frame signals the waitable object later.
+    // Only a present that queued a frame signals the waitable object later. An occluded window
+    // (covered, or exclusive fullscreen lost) shows nothing: the next wait sleeps instead.
     HRESULT result = directx11->swap_chain->Present(sync_interval, flags);
-    if (SUCCEEDED(result))
+    directx11->last_present_occluded = result == DXGI_STATUS_OCCLUDED;
+    if (result == S_OK)
     {
         directx11->presented_since_wait = true;
     }
@@ -1966,8 +2064,19 @@ static RendererTextureHandle directx11_create_compressed_texture(
         level_height = level_height > 1 ? level_height / 2 : 1;
     }
 
+    // The GPU reads exactly this many bytes: a smaller buffer would be read past its end.
+    uint64_t needed = (uint64_t)(cursor - (const uint8_t*)description.pixels);
+    if (description.pixels_size != needed)
+    {
+        log_error("A %dx%d compressed texture with %u mip levels needs %llu bytes, got %llu",
+                  description.width, description.height, description.mip_levels, needed,
+                  description.pixels_size);
+        return {};
+    }
+
     uint32_t slot = 0;
-    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    while (slot < directx11->texture_count &&
+           (directx11->textures[slot].view || directx11->textures[slot].retired))
     {
         slot += 1;
     }
@@ -2049,7 +2158,8 @@ static bool directx11_create_target_texture(Directx11State* directx11,
                                            RendererTextureHandle* handle)
 {
     uint32_t slot = 0;
-    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    while (slot < directx11->texture_count &&
+           (directx11->textures[slot].view || directx11->textures[slot].retired))
     {
         slot += 1;
     }
@@ -2139,9 +2249,11 @@ static bool directx11_create_game_image(Directx11State* directx11)
 
     // FIT scales the game image by any amount, so it is filtered smoothly. It is always opaque,
     // so its premultiplied and straight colors are the same.
+    Directx11Texture* game_entry = directx11_find_texture(directx11, directx11->game_texture);
+    game_entry->internal = true;
     if (directx11->scale_mode == RendererScaleMode::FIT)
     {
-        directx11_find_texture(directx11, directx11->game_texture)->smooth = true;
+        game_entry->smooth = true;
     }
 
     if (directx11->sample_count <= 1)
@@ -2183,7 +2295,7 @@ static void directx11_release_game_image(Directx11State* directx11)
         directx11_release((IUnknown**)&entry->target_view);
         directx11_release((IUnknown**)&entry->view);
         directx11_release((IUnknown**)&entry->texture);
-        entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
+        directx11_next_generation(&entry->generation, &entry->retired);
     }
 
     directx11->game_texture = {};
@@ -2199,6 +2311,11 @@ static void directx11_resolve_game_image(Directx11State* directx11)
     }
 
     Directx11Texture* entry = directx11_find_texture(directx11, directx11->game_texture);
+    if (!entry)
+    {
+        return;
+    }
+
     directx11->context->ResolveSubresource(entry->texture, 0, directx11->msaa_texture, 0,
                                            directx11->texture_format);
 }
@@ -2584,8 +2701,10 @@ static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
                                                uint32_t texture_value,
                                                uint32_t* slot)
 {
-    // The GPU can't read a texture while drawing into it.
-    if (texture_value == directx11->current_target.value && texture_value != 0)
+    // The GPU can't read a texture while drawing into it (a render target, or the game image).
+    bool self_draw = (texture_value == directx11->current_target.value && texture_value != 0) ||
+                     directx11_is_game_image(directx11, texture_value);
+    if (self_draw)
     {
         if (!directx11->warned_self_draw)
         {
@@ -2674,7 +2793,8 @@ static void directx11_flush(Directx11State* directx11)
             continue;
         }
 
-        if (texture.value == directx11->current_target.value)
+        if (texture.value == directx11->current_target.value ||
+            directx11_is_game_image(directx11, texture.value))
         {
             if (!directx11->warned_self_draw)
             {
@@ -2764,8 +2884,9 @@ static void directx11_linear_clear_color(const Directx11State* directx11, float*
 // Rounds a pixel edge to a whole pixel inside 0..size.
 static LONG directx11_clamp_pixel(float value, int32_t size)
 {
+    // Written so NaN also gives 0: every comparison with NaN is false.
     float rounded = floorf(value + HALF);
-    if (rounded < 0.0f)
+    if (!(rounded >= 0.0f))
     {
         return 0;
     }
@@ -2781,7 +2902,8 @@ static LONG directx11_clamp_pixel(float value, int32_t size)
 // Converts a 0-1 channel to a rounded byte, clamping values outside the range.
 static uint32_t directx11_pack_channel(float value)
 {
-    float clamped = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+    // NaN fails value >= 0 and gives 0.
+    float clamped = value >= 0.0f ? (value <= 1.0f ? value : 1.0f) : 0.0f;
     return (uint32_t)(clamped * COLOR_CHANNEL_MAX + 0.5f);
 }
 
@@ -2927,7 +3049,7 @@ static bool directx11_resize_swap_chain(Directx11State* directx11, int32_t width
 
 // Enters exclusive fullscreen when it is wanted and the window is shown and in front (at start,
 // and on return from alt-tab, when Windows has taken it away), and leaves it when it isn't
-// wanted. The back buffers are resized after each change, as DXGI requires.
+// wanted. Any change, by the renderer or by Windows, resizes the back buffers, as DXGI requires.
 static void directx11_update_fullscreen(Directx11State* directx11)
 {
     if (directx11->device_lost)
@@ -2940,35 +3062,84 @@ static void directx11_update_fullscreen(Directx11State* directx11)
     {
         fullscreen = FALSE;
     }
+
+    bool was_active = directx11->exclusive_active;
     directx11->exclusive_active = fullscreen != FALSE;
+    if (was_active != directx11->exclusive_active)
+    {
+        RECT client = {};
+        GetClientRect(directx11->window, &client);
+        if (client.right > 0 && client.bottom > 0 &&
+            !directx11_resize_swap_chain(directx11, client.right, client.bottom))
+        {
+            directx11_fail(directx11, "Resizing after a fullscreen change");
+            return;
+        }
+    }
 
     bool in_front = GetForegroundWindow() == directx11->window &&
                     IsWindowVisible(directx11->window) && !IsIconic(directx11->window);
     bool enter = directx11->exclusive_wanted && !directx11->exclusive_active && in_front;
     bool leave = !directx11->exclusive_wanted && directx11->exclusive_active;
-    if (!enter && !leave)
+    if (enter || leave)
     {
-        return;
+        directx11_set_fullscreen(directx11, enter);
     }
+}
 
-    HRESULT result = directx11->swap_chain->SetFullscreenState(enter ? TRUE : FALSE, nullptr);
+// Enters or leaves exclusive fullscreen and resizes the back buffers. A failure to enter is
+// logged once per request and tried again next frame; a failed resize stops the renderer.
+static void directx11_set_fullscreen(Directx11State* directx11, bool exclusive)
+{
+    HRESULT result = directx11->swap_chain->SetFullscreenState(exclusive ? TRUE : FALSE, nullptr);
     if (FAILED(result))
     {
-        // Tried again every frame; logged once per request.
         if (!directx11->warned_exclusive)
         {
             log_warning("Exclusive fullscreen could not be %s (0x%08lx); staying in a window",
-                        enter ? "entered" : "left", (unsigned long)result);
+                        exclusive ? "entered" : "left", (unsigned long)result);
             directx11->warned_exclusive = true;
         }
         return;
     }
 
-    directx11->exclusive_active = enter;
+    directx11->exclusive_active = exclusive;
     RECT client = {};
     GetClientRect(directx11->window, &client);
-    if (client.right > 0 && client.bottom > 0)
+    if (client.right > 0 && client.bottom > 0 &&
+        !directx11_resize_swap_chain(directx11, client.right, client.bottom))
     {
-        directx11_resize_swap_chain(directx11, client.right, client.bottom);
+        directx11_fail(directx11, "Resizing after a fullscreen change");
     }
+}
+
+// Stops the renderer after a failure it can't recover from (the back buffer or game image is
+// gone): renderer_is_device_lost turns true, and nothing draws after that.
+static void directx11_fail(Directx11State* directx11, const char* what)
+{
+    if (!directx11->device_lost)
+    {
+        log_error("%s failed; the renderer can't continue", what);
+    }
+    directx11->device_lost = true;
+}
+
+// Moves a slot's generation on, so old handles stop working. A slot whose generation would wrap
+// is retired instead (never used again), or a very old handle could become valid again.
+static void directx11_next_generation(uint32_t* generation, bool* retired)
+{
+    if (*generation >= HANDLE_GENERATION_MAX)
+    {
+        *retired = true;
+        return;
+    }
+
+    *generation += 1;
+}
+
+// Whether texture_value is the game image while draws go into it (no render target set).
+static bool directx11_is_game_image(const Directx11State* directx11, uint32_t texture_value)
+{
+    return directx11->current_target.value == 0 && texture_value != 0 &&
+           texture_value == directx11->game_texture.value;
 }

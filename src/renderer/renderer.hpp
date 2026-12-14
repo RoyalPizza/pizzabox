@@ -126,6 +126,10 @@ struct RendererTextureDescription
     // must hold premultiplied colors; the compressing tool does that.
     uint32_t mip_levels = 1;
 
+    // Compressed textures only: the bytes in pixels. It must be exactly what the size, format
+    // and mip levels need, or the texture is refused (the GPU would read past a short buffer).
+    uint64_t pixels_size = 0;
+
     // Whether renderer_update_texture may change its pixels later (a generated map, a paint
     // canvas). Textures that never change are faster left at false. Not for compressed textures.
     bool updatable = false;

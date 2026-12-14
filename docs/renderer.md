@@ -47,8 +47,10 @@ renderer_end_frame(&renderer);        // draws what's left, scales the game imag
   input is read as late as possible. It returns at once if nothing was presented since the last
   wait (a minimized window).
 - Call `renderer_resize` when the window size changes (0 x 0 means minimized: skip drawing).
-- `renderer_is_device_lost` turns true after a driver crash or update; nothing draws after that,
-  the game should quit.
+- `renderer_is_device_lost` turns true after a driver crash or update, or a failure the renderer
+  can't recover from (the GPU refusing a new window size); nothing draws after that, every call
+  is safe, and the game should quit.
+- A covered (occluded) window shows nothing: the loop sleeps ~16 ms a frame instead of drawing.
 - `renderer_set_exclusive_fullscreen` goes with the platform's EXCLUSIVE_FULLSCREEN window mode;
   the swap chain takes the display at `begin_frame` while the window is in front (see
   `docs/platform.md`). No tearing flag is used while in it.
@@ -112,7 +114,9 @@ few textures (atlases); don't flip state back and forth inside a loop.
 
 `renderer_create_texture(description)` returns a handle; `renderer_destroy_texture` frees it.
 Handles carry a generation, so a handle to a destroyed texture draws nothing even after its slot
-is reused. Up to 256 textures (including render targets) at once.
+is reused (23 bits: a slot that would wrap is retired, never reused). Up to 256 textures
+(including render targets) at once. The renderer's own textures (the white texture, the game
+image) can't be destroyed, drawn into or drawn from with a guessed handle.
 
 `RendererTextureDescription`:
 
@@ -122,6 +126,7 @@ is reused. Up to 256 textures (including render targets) at once.
 | `filter` | PIXEL (default): nearest texel, no extra memory. SMOOTH: filtered, mipmapped, a third more memory. |
 | `format` | RGBA8 (default), BC1 (1/8 the memory, opaque or on/off alpha), BC3 (1/4, smooth alpha), BC7 (1/4, best quality). |
 | `mip_levels` | Compressed only: how many levels `pixels` holds (the GPU can't make them for compressed formats). |
+| `pixels_size` | Compressed only: the bytes in `pixels`; must be exactly what size, format and levels need, or the texture is refused. |
 | `updatable` | Allow `renderer_update_texture` later (generated maps, paint canvases). Not for compressed. |
 
 - **SMOOTH** textures are stored premultiplied (so see-through edges don't get light or dark
