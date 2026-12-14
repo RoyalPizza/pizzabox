@@ -103,6 +103,23 @@ constexpr wchar_t TEST_THREE_BYTE_CHARACTER = 0x20ac;
 constexpr uint32_t TEST_LONG_TITLE_REPEATS = 200;
 constexpr int32_t TEST_MAX_TITLE_UNITS = 255;
 constexpr wchar_t TEST_REPLACEMENT_CHARACTER = 0xfffd;
+
+// Renderer chaos: frames of random but valid calls (every draw kind, state change, target,
+// shader, update, destroy and remake, resize) must log no problem at all; in Debug builds that
+// includes every message from Direct3D's debug layer.
+constexpr uint32_t TEST_CHAOS_FRAMES = 240;
+constexpr uint32_t TEST_CHAOS_MAX_CALLS = 400;
+constexpr uint32_t TEST_CHAOS_TEXTURES = 6;
+constexpr uint32_t TEST_CHAOS_TARGETS = 3;
+constexpr uint32_t TEST_CHAOS_TEXTURE_SIZE = 8;
+constexpr uint32_t TEST_CHAOS_MESH_VERTICES = 9;
+constexpr uint32_t TEST_CHAOS_MESH_INDICES = 24;
+constexpr uint32_t TEST_CHAOS_TEXT_LENGTH = 24;
+constexpr uint32_t TEST_CHAOS_CALL_KINDS = 24;
+constexpr float TEST_CHAOS_SPAN = 96.0f;
+constexpr float TEST_CHAOS_FAR = 1.0e7f;
+constexpr int32_t TEST_CHAOS_MIN_WINDOW = 16;
+constexpr int32_t TEST_CHAOS_MAX_WINDOW = 200;
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -313,6 +330,13 @@ static bool test_red_rect_shows(RendererState* renderer);
 static void test_platform_misuse(TestRun* run, PlatformState* platform);
 static void test_minimized_window(TestRun* run, PlatformState* platform);
 static void test_platform_init_titles(TestRun* run);
+static void test_renderer_chaos(TestRun* run, RendererState* renderer,
+                                const PlatformState& platform);
+static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup);
+static float test_random_float(uint64_t* state, float low, float high);
+static RendererColor test_random_color(uint64_t* state);
+static RendererRect test_random_rect(uint64_t* state);
+static RendererTextureHandle test_chaos_texture(RendererState* renderer, uint64_t* state);
 static bool test_write_file(const char* path, const void* data, uint64_t size);
 static uint32_t test_pack_begin(uint8_t* pack, uint32_t entry_count);
 static uint32_t test_pack_add(uint8_t* pack, uint32_t size, ResourceType type, const char* path,
@@ -434,6 +458,7 @@ int main()
     test_anti_aliasing(&run, &renderer, platform);
     test_gamma_correct(&run, &renderer, platform);
     test_renderer_misuse(&run, &renderer, platform);
+    test_renderer_chaos(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
     test_arena_edges(&run);
@@ -1186,6 +1211,393 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
                "a stopped renderer can be started again");
 }
 
+// The chaos run on the plain renderer, then on one with every opt-in feature: a fixed game size
+// scaled with FIT, 4x anti-aliasing and gamma correction. Leaves a plain renderer running.
+static void test_renderer_chaos(TestRun* run, RendererState* renderer,
+                                const PlatformState& platform)
+{
+    test_chaos_run(run, renderer, "plain");
+
+    renderer_shutdown(renderer);
+    RendererDescription description = {};
+    description.native_window = platform.window_handle;
+    description.width = WINDOW_SIZE;
+    description.height = WINDOW_SIZE;
+    description.game_width = TEST_FIXED_GAME_WIDTH;
+    description.game_height = TEST_FIXED_GAME_HEIGHT;
+    description.scale_mode = RendererScaleMode::FIT;
+    description.multisample_count = ANTI_ALIASING_SAMPLES;
+    description.gamma_correct = true;
+    bool started = renderer_init(renderer, description);
+    test_check(run, started, "a renderer with every opt-in feature starts");
+    if (started)
+    {
+        test_chaos_run(run, renderer, "every opt-in feature");
+    }
+
+    test_check(run, test_restart_renderer(renderer, platform, 1),
+               "the plain renderer starts again after the chaos");
+}
+
+// Random valid calls for many frames. Nothing may log a problem, crash or lose the device.
+// Render targets are never drawn into themselves and shader textures are never the current
+// target: those are refused with a warning on purpose.
+static void test_chaos_run(TestRun* run, RendererState* renderer, const char* setup)
+{
+    uint64_t state = TEST_RANDOM_SEED;
+    Font font = {};
+    bool font_ready = font_init(&font, renderer);
+    RendererTextureHandle textures[TEST_CHAOS_TEXTURES] = {};
+    RendererTextureHandle targets[TEST_CHAOS_TARGETS] = {};
+    for (RendererTextureHandle& texture : textures)
+    {
+        texture = test_chaos_texture(renderer, &state);
+    }
+    for (RendererTextureHandle& target : targets)
+    {
+        target = renderer_create_render_target(renderer, (int32_t)TEST_CHAOS_TEXTURE_SIZE * 4,
+                                               (int32_t)TEST_CHAOS_TEXTURE_SIZE * 4);
+    }
+    const char* shader_paths[] = { RED_SHADER, PARAMETER_SHADER, SWIZZLE_SHADER, MASK_SHADER,
+                                   SHADER_TEXTURE_SHADER };
+    RendererShaderHandle shaders[sizeof(shader_paths) / sizeof(shader_paths[0])] = {};
+    for (uint32_t index = 0; index < sizeof(shader_paths) / sizeof(shader_paths[0]); ++index)
+    {
+        shaders[index] = test_create_shader(renderer, shader_paths[index]);
+    }
+    uint32_t shader_count = sizeof(shaders) / sizeof(shaders[0]);
+
+    uint32_t pixels[TEST_CHAOS_TEXTURE_SIZE * TEST_CHAOS_TEXTURE_SIZE];
+    RendererVertex vertices[TEST_CHAOS_MESH_VERTICES];
+    uint16_t indices[TEST_CHAOS_MESH_INDICES];
+    char text[TEST_CHAOS_TEXT_LENGTH + 1];
+    uint32_t problems_before = log_get_problem_count();
+    uint64_t quads = 0;
+    bool all_ready = font_ready;
+    for (RendererTextureHandle texture : textures)
+    {
+        all_ready = all_ready && texture.value != 0;
+    }
+
+    for (uint32_t frame = 0; frame < TEST_CHAOS_FRAMES; ++frame)
+    {
+        if (frame % 37 == 36)
+        {
+            int32_t size = TEST_CHAOS_MIN_WINDOW +
+                           (int32_t)(test_random(&state) %
+                                     (TEST_CHAOS_MAX_WINDOW - TEST_CHAOS_MIN_WINDOW));
+            renderer_resize(renderer, size, size + (int32_t)(test_random(&state) % 7));
+        }
+
+        renderer_begin_frame(renderer, test_random_color(&state));
+        RendererTextureHandle current_target = {};
+        uint32_t calls = (uint32_t)(test_random(&state) % TEST_CHAOS_MAX_CALLS);
+        for (uint32_t call = 0; call < calls; ++call)
+        {
+            RendererTextureHandle texture = textures[test_random(&state) % TEST_CHAOS_TEXTURES];
+            RendererTextureHandle target = targets[test_random(&state) % TEST_CHAOS_TARGETS];
+            // A target can be drawn from unless it is the one being drawn into.
+            RendererTextureHandle source = (test_random(&state) % 4 == 0 &&
+                                            target.value != current_target.value)
+                                               ? target
+                                               : texture;
+            switch (test_random(&state) % TEST_CHAOS_CALL_KINDS)
+            {
+                case 0:
+                case 1:
+                    renderer_draw_rect(renderer, test_random_rect(&state),
+                                       test_random_color(&state));
+                    break;
+
+                case 2:
+                case 3:
+                    renderer_draw_texture(renderer, source, test_random_rect(&state));
+                    break;
+
+                case 4:
+                    renderer_draw_texture_region(renderer, source, test_random_rect(&state),
+                                                 test_random_rect(&state),
+                                                 test_random_color(&state));
+                    break;
+
+                case 5:
+                case 6:
+                {
+                    RendererSprite sprite = {};
+                    sprite.texture = source;
+                    sprite.rect = test_random_rect(&state);
+                    sprite.source = test_random(&state) % 2 ? test_random_rect(&state)
+                                                            : RendererRect{};
+                    sprite.color = test_random_color(&state);
+                    sprite.flip_x = test_random(&state) % 2 == 0;
+                    sprite.flip_y = test_random(&state) % 2 == 0;
+                    sprite.rotation = test_random_float(&state, -10.0f, 10.0f);
+                    sprite.pivot = { test_random_float(&state, -1.0f, 2.0f),
+                                     test_random_float(&state, -1.0f, 2.0f) };
+                    renderer_draw_sprite(renderer, sprite);
+                    break;
+                }
+
+                case 7:
+                {
+                    RendererPoint points[3];
+                    RendererColor colors[3];
+                    for (uint32_t corner = 0; corner < 3; ++corner)
+                    {
+                        points[corner] = { test_random_float(&state, -8.0f, TEST_CHAOS_SPAN),
+                                           test_random_float(&state, -8.0f, TEST_CHAOS_SPAN) };
+                        colors[corner] = test_random_color(&state);
+                    }
+                    renderer_draw_triangle(renderer, points, colors);
+                    break;
+                }
+
+                case 8:
+                {
+                    for (RendererVertex& vertex : vertices)
+                    {
+                        vertex = { test_random_float(&state, 0.0f, TEST_CHAOS_SPAN),
+                                   test_random_float(&state, 0.0f, TEST_CHAOS_SPAN),
+                                   test_random_float(&state, 0.0f, 1.0f),
+                                   test_random_float(&state, 0.0f, 1.0f),
+                                   test_random_color(&state) };
+                    }
+                    for (uint16_t& index : indices)
+                    {
+                        index = (uint16_t)(test_random(&state) % TEST_CHAOS_MESH_VERTICES);
+                    }
+                    RendererTextureHandle mesh_texture = test_random(&state) % 3 == 0
+                                                             ? RendererTextureHandle{}
+                                                             : source;
+                    renderer_draw_mesh(renderer, mesh_texture, vertices,
+                                       TEST_CHAOS_MESH_VERTICES, indices,
+                                       (uint32_t)(test_random(&state) % 9) * 3);
+                    break;
+                }
+
+                case 9:
+                {
+                    RendererPoint from = { test_random_float(&state, 0.0f, TEST_CHAOS_SPAN),
+                                           test_random_float(&state, 0.0f, TEST_CHAOS_SPAN) };
+                    RendererPoint to = { test_random_float(&state, 0.0f, TEST_CHAOS_SPAN),
+                                         test_random_float(&state, 0.0f, TEST_CHAOS_SPAN) };
+                    shapes_draw_line(renderer, from, to, test_random_float(&state, 0.0f, 6.0f),
+                                     test_random_color(&state));
+                    shapes_draw_rect_outline(renderer, test_random_rect(&state),
+                                             test_random_float(&state, 0.0f, 4.0f),
+                                             test_random_color(&state));
+                    break;
+                }
+
+                case 10:
+                {
+                    RendererPoint center = { test_random_float(&state, 0.0f, TEST_CHAOS_SPAN),
+                                             test_random_float(&state, 0.0f, TEST_CHAOS_SPAN) };
+                    float radius = test_random_float(&state, 0.0f, TEST_CHAOS_SPAN);
+                    shapes_draw_circle(renderer, center, radius, test_random_color(&state));
+                    shapes_draw_circle_outline(renderer, center, radius,
+                                               test_random_float(&state, 0.0f, 8.0f),
+                                               test_random_color(&state));
+                    break;
+                }
+
+                case 11:
+                    for (uint32_t index = 0; index < TEST_CHAOS_TEXT_LENGTH; ++index)
+                    {
+                        text[index] = (char)(1 + test_random(&state) % 255);
+                    }
+                    text[TEST_CHAOS_TEXT_LENGTH] = 0;
+                    font_draw_text(renderer, font, text, test_random_float(&state, -8.0f, 64.0f),
+                                   test_random_float(&state, -8.0f, 64.0f),
+                                   test_random_float(&state, 0.5f, 3.0f),
+                                   test_random_color(&state));
+                    break;
+
+                case 12:
+                    renderer_set_blend_mode(renderer,
+                                            (RendererBlendMode)(test_random(&state) % 4));
+                    break;
+
+                case 13:
+                    renderer_set_scissor(renderer, test_random_rect(&state));
+                    break;
+
+                case 14:
+                    renderer_clear_scissor(renderer);
+                    break;
+
+                case 15:
+                {
+                    RendererCamera camera = { test_random_float(&state, -TEST_CHAOS_FAR,
+                                                                TEST_CHAOS_FAR),
+                                              test_random_float(&state, -64.0f, 64.0f),
+                                              test_random_float(&state, 0.25f, 4.0f) };
+                    if (test_random(&state) % 2)
+                    {
+                        camera.x = test_random_float(&state, -64.0f, 64.0f);
+                    }
+                    renderer_set_camera(renderer, camera);
+                    break;
+                }
+
+                case 16:
+                    renderer_set_screen_space(renderer);
+                    break;
+
+                case 17:
+                    current_target = test_random(&state) % 3 == 0 ? RendererTextureHandle{}
+                                                                  : target;
+                    renderer_set_render_target(renderer, current_target);
+                    break;
+
+                case 18:
+                    renderer_clear(renderer, test_random_color(&state));
+                    break;
+
+                case 19:
+                {
+                    uint32_t pick = (uint32_t)(test_random(&state) % (shader_count + 1));
+                    renderer_set_shader(renderer, pick == shader_count ? RendererShaderHandle{}
+                                                                       : shaders[pick]);
+                    RendererShaderParameters parameters = {};
+                    for (float& value : parameters.values)
+                    {
+                        value = test_random_float(&state, -2.0f, 2.0f);
+                    }
+                    renderer_set_shader_parameters(renderer, parameters);
+                    break;
+                }
+
+                case 20:
+                {
+                    RendererTextureHandle extra[4];
+                    uint32_t count = (uint32_t)(test_random(&state) % 5);
+                    for (uint32_t index = 0; index < count; ++index)
+                    {
+                        extra[index] = textures[test_random(&state) % TEST_CHAOS_TEXTURES];
+                    }
+                    renderer_set_shader_textures(renderer, count ? extra : nullptr, count);
+                    break;
+                }
+
+                case 21:
+                {
+                    uint32_t index = (uint32_t)(test_random(&state) % TEST_CHAOS_TEXTURES);
+                    int32_t x = (int32_t)(test_random(&state) % TEST_CHAOS_TEXTURE_SIZE);
+                    int32_t y = (int32_t)(test_random(&state) % TEST_CHAOS_TEXTURE_SIZE);
+                    int32_t width = 1 + (int32_t)(test_random(&state) %
+                                                  (TEST_CHAOS_TEXTURE_SIZE - x));
+                    int32_t height = 1 + (int32_t)(test_random(&state) %
+                                                   (TEST_CHAOS_TEXTURE_SIZE - y));
+                    for (uint32_t& pixel : pixels)
+                    {
+                        pixel = (uint32_t)test_random(&state);
+                    }
+                    renderer_update_texture(renderer, textures[index], x, y, width, height,
+                                            pixels);
+                    break;
+                }
+
+                case 22:
+                {
+                    // Destroyed while possibly in the batch, set as a shader texture or drawn
+                    // earlier this frame; made again at once so the pool stays live.
+                    uint32_t index = (uint32_t)(test_random(&state) % TEST_CHAOS_TEXTURES);
+                    renderer_destroy_texture(renderer, textures[index]);
+                    textures[index] = test_chaos_texture(renderer, &state);
+                    all_ready = all_ready && textures[index].value != 0;
+                    break;
+                }
+
+                default:
+                {
+                    // A render target destroyed mid-frame, maybe while drawn into, then remade.
+                    uint32_t index = (uint32_t)(test_random(&state) % TEST_CHAOS_TARGETS);
+                    if (targets[index].value == current_target.value)
+                    {
+                        current_target = {};
+                    }
+                    renderer_destroy_texture(renderer, targets[index]);
+                    targets[index] = renderer_create_render_target(
+                        renderer, (int32_t)TEST_CHAOS_TEXTURE_SIZE * 4,
+                        (int32_t)TEST_CHAOS_TEXTURE_SIZE * 4);
+                    all_ready = all_ready && targets[index].value != 0;
+                    break;
+                }
+            }
+        }
+
+        renderer_end_frame(renderer);
+        quads += renderer_get_frame_stats(*renderer).quads;
+    }
+
+    uint32_t problems = log_get_problem_count() - problems_before;
+    log_info("Chaos (%s): %u frames, %llu quads, %u problems logged", setup, TEST_CHAOS_FRAMES,
+             quads, problems);
+    test_check(run, all_ready, "the chaos test's textures, targets and font were all created");
+    test_check(run, problems == 0 && !renderer_is_device_lost(*renderer),
+               "frames of random valid calls log no problem (and no Direct3D debug message)");
+    renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE);
+    for (RendererTextureHandle texture : textures)
+    {
+        renderer_destroy_texture(renderer, texture);
+    }
+    for (RendererTextureHandle target : targets)
+    {
+        renderer_destroy_texture(renderer, target);
+    }
+    for (RendererShaderHandle shader : shaders)
+    {
+        renderer_destroy_shader(renderer, shader);
+    }
+    font_shutdown(&font, renderer);
+    test_check(run, test_red_rect_shows(renderer) || strcmp(setup, "plain") != 0,
+               "the renderer draws normally after the chaos");
+}
+
+static float test_random_float(uint64_t* state, float low, float high)
+{
+    float unit = (float)(test_random(state) >> 40) / (float)(1ull << 24);
+    return low + (high - low) * unit;
+}
+
+static RendererColor test_random_color(uint64_t* state)
+{
+    return RendererColor{ test_random_float(state, 0.0f, 1.0f),
+                          test_random_float(state, 0.0f, 1.0f),
+                          test_random_float(state, 0.0f, 1.0f),
+                          test_random_float(state, 0.0f, 1.0f) };
+}
+
+// A rect mostly on screen, sometimes partly or far off it, sometimes empty.
+static RendererRect test_random_rect(uint64_t* state)
+{
+    float reach = test_random(state) % 16 == 0 ? TEST_CHAOS_FAR : TEST_CHAOS_SPAN;
+    return RendererRect{ test_random_float(state, -16.0f, reach),
+                         test_random_float(state, -16.0f, TEST_CHAOS_SPAN),
+                         test_random_float(state, 0.0f, TEST_CHAOS_SPAN / 2.0f),
+                         test_random_float(state, 0.0f, TEST_CHAOS_SPAN / 2.0f) };
+}
+
+// An updatable texture of random pixels, PIXEL or SMOOTH.
+static RendererTextureHandle test_chaos_texture(RendererState* renderer, uint64_t* state)
+{
+    uint32_t pixels[TEST_CHAOS_TEXTURE_SIZE * TEST_CHAOS_TEXTURE_SIZE];
+    for (uint32_t& pixel : pixels)
+    {
+        pixel = (uint32_t)test_random(state);
+    }
+
+    RendererTextureDescription description = {};
+    description.width = (int32_t)TEST_CHAOS_TEXTURE_SIZE;
+    description.height = (int32_t)TEST_CHAOS_TEXTURE_SIZE;
+    description.pixels = pixels;
+    description.updatable = true;
+    description.filter = test_random(state) % 2 ? RendererTextureFilter::SMOOTH
+                                                : RendererTextureFilter::PIXEL;
+    return renderer_create_texture(renderer, description);
+}
+
 // Draws a red square at the top-left and returns whether it shows.
 static bool test_red_rect_shows(RendererState* renderer)
 {
@@ -1830,6 +2242,16 @@ static void test_minimized_window(TestRun* run, PlatformState* platform)
                     (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION,
                "it comes back as the window it was");
 
+    // Maximized, then fullscreen, minimized, and back to windowed: it comes back maximized.
+    ShowWindow(window, SW_SHOWMAXIMIZED);
+    platform_set_window_mode(platform, PlatformWindowMode::BORDERLESS_FULLSCREEN);
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    ShowWindow(window, SW_RESTORE);
+    test_check(run, IsZoomed(window) != FALSE,
+               "a maximized window gone fullscreen and minimized comes back maximized");
+    ShowWindow(window, SW_RESTORE);
+
     ShowWindow(window, SW_HIDE);
     platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
 }
@@ -2308,6 +2730,18 @@ static void test_fixed_game_resolution(TestRun* run,
                                                    RGBA_BYTES_PER_PIXEL;
     test_check(run, captured && red_pixel[0] == CHANNEL_MAX && red_pixel[1] == 0,
                "drawing goes into the game image");
+
+    // The end-of-frame copy into the window reads the game image; it must not be refused as a
+    // draw of the image into itself (which once left the window blank, logging a warning).
+    uint32_t problems = log_get_problem_count();
+    for (uint32_t frame = 0; frame < 3; ++frame)
+    {
+        renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+        renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+        renderer_end_frame(renderer);
+    }
+    test_check(run, log_get_problem_count() == problems,
+               "frames with a fixed game size log no problem (the window copy isn't refused)");
 
     // 32x24 scaled by 2 is 64x48, centered with 8 pixels above and below.
     RendererPoint bar_end = { 0.0f, FIXED_GAME_BAR };

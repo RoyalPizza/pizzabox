@@ -16,6 +16,7 @@ static ResourceType pack_get_resource_type(const char* path);
 static bool pack_write_file(FILE* pack_file, const char* path);
 static bool pack_copy_bytes(FILE* pack_file, FILE* input, uint64_t size);
 static bool pack_write_all(const char* output_path, int argc, char** argv);
+static bool pack_extension_is(const char* extension, const char* lowercase);
 
 int main(int argc, char** argv)
 {
@@ -109,12 +110,12 @@ static ResourceType pack_get_resource_type(const char* path)
 {
     // Any case: X.WAV is audio too, or the engine would look for it as a texture.
     const char* extension = strrchr(path, '.');
-    if (extension && _stricmp(extension, ".wav") == 0)
+    if (extension && pack_extension_is(extension, ".wav"))
     {
         return ResourceType::AUDIO;
     }
 
-    if (extension && _stricmp(extension, ".cso") == 0)
+    if (extension && pack_extension_is(extension, ".cso"))
     {
         return ResourceType::SHADER;
     }
@@ -145,14 +146,8 @@ static bool pack_write_file(FILE* pack_file, const char* path)
         return false;
     }
 
-    // 64-bit: ftell is 32-bit on Windows.
-    int64_t file_size = -1;
-    if (_fseeki64(input, 0, SEEK_END) == 0)
-    {
-        file_size = _ftelli64(input);
-    }
-
-    if (file_size <= 0 || _fseeki64(input, 0, SEEK_SET) != 0)
+    uint64_t data_size = 0;
+    if (!file_get_size(input, &data_size) || data_size == 0)
     {
         fclose(input);
         log_error("Resource is empty or unreadable: %s", path);
@@ -160,7 +155,6 @@ static bool pack_write_file(FILE* pack_file, const char* path)
     }
 
     uint32_t type = (uint32_t)pack_get_resource_type(path);
-    uint64_t data_size = (uint64_t)file_size;
 
     bool written = pack_write_exact(pack_file, &type, sizeof(type)) &&
                    pack_write_exact(pack_file, &path_length, sizeof(path_length)) &&
@@ -203,4 +197,27 @@ static bool pack_copy_bytes(FILE* pack_file, FILE* input, uint64_t size)
     }
 
     return true;
+}
+
+// Compares an extension to a lowercase one, ignoring case (portable, unlike _stricmp).
+static bool pack_extension_is(const char* extension, const char* lowercase)
+{
+    while (*extension && *lowercase)
+    {
+        char character = *extension;
+        if (character >= 'A' && character <= 'Z')
+        {
+            character = (char)(character - 'A' + 'a');
+        }
+
+        if (character != *lowercase)
+        {
+            return false;
+        }
+
+        extension += 1;
+        lowercase += 1;
+    }
+
+    return *extension == 0 && *lowercase == 0;
 }

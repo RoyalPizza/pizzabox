@@ -168,6 +168,7 @@ static void win32_add_text(WPARAM code_unit);
 static void win32_update_cursor_clip();
 static void win32_track_mouse(HWND hwnd);
 static void win32_cover_monitor(HWND window);
+static POINT win32_workspace_origin();
 static bool win32_convert_title(const char* title, wchar_t* wide_title);
 static void win32_fail_init(PlatformState* platform, HWND window);
 static uint32_t win32_encode_utf8(uint32_t character, char* bytes);
@@ -395,7 +396,12 @@ void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode)
             }
             else if (minimized)
             {
+                // Comes back maximized if it was maximized before going fullscreen.
                 placement.showCmd = SW_SHOWMINNOACTIVE;
+                if (windowed_placement.showCmd == SW_SHOWMAXIMIZED)
+                {
+                    placement.flags |= WPF_RESTORETOMAXIMIZED;
+                }
             }
             else if (placement.showCmd != SW_SHOWMAXIMIZED)
             {
@@ -451,6 +457,7 @@ bool platform_set_window_size(PlatformState* platform, int32_t width, int32_t he
         placement.rcNormalPosition.right = placement.rcNormalPosition.left + size.cx;
         placement.rcNormalPosition.bottom = placement.rcNormalPosition.top + size.cy;
         placement.showCmd = SW_SHOWMINNOACTIVE;
+        placement.flags &= ~(UINT)WPF_RESTORETOMAXIMIZED;
         return SetWindowPlacement(window, &placement) != FALSE;
     }
 
@@ -896,9 +903,14 @@ static void win32_cover_monitor(HWND window)
     placement.length = sizeof(placement);
     GetWindowPlacement(window, &placement);
     bool minimized = IsIconic(window) != FALSE;
+
+    // The restored place is in workspace coordinates: screen coordinates moved by where the
+    // main monitor's work area starts (a taskbar on the top or left shifts them).
+    POINT workspace = win32_workspace_origin();
+    RECT restored_on_screen = placement.rcNormalPosition;
+    OffsetRect(&restored_on_screen, workspace.x, workspace.y);
     HMONITOR monitor_handle = minimized
-                                  ? MonitorFromRect(&placement.rcNormalPosition,
-                                                    MONITOR_DEFAULTTONEAREST)
+                                  ? MonitorFromRect(&restored_on_screen, MONITOR_DEFAULTTONEAREST)
                                   : MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitor = {};
     monitor.cbSize = sizeof(monitor);
@@ -910,11 +922,10 @@ static void win32_cover_monitor(HWND window)
 
     if (minimized)
     {
-        // Workspace coordinates leave out the taskbar; a fullscreen window covers it.
         RECT area = monitor.rcMonitor;
-        OffsetRect(&area, monitor.rcMonitor.left - monitor.rcWork.left,
-                   monitor.rcMonitor.top - monitor.rcWork.top);
+        OffsetRect(&area, -workspace.x, -workspace.y);
         placement.rcNormalPosition = area;
+        placement.flags &= ~(UINT)WPF_RESTORETOMAXIMIZED;
         placement.showCmd = SW_SHOWMINNOACTIVE;
         SetWindowPlacement(window, &placement);
         SetWindowPos(window, nullptr, 0, 0, 0, 0,
@@ -928,6 +939,22 @@ static void win32_cover_monitor(HWND window)
     {
         log_warning("The window could not cover its monitor (%lu)", GetLastError());
     }
+}
+
+// Where workspace coordinates (a window's restored place) start on screen: the top-left of the
+// main monitor's work area.
+static POINT win32_workspace_origin()
+{
+    POINT origin = {};
+    MONITORINFO primary = {};
+    primary.cbSize = sizeof(primary);
+    POINT screen_origin = {};
+    if (GetMonitorInfoW(MonitorFromPoint(screen_origin, MONITOR_DEFAULTTOPRIMARY), &primary))
+    {
+        origin.x = primary.rcWork.left;
+        origin.y = primary.rcWork.top;
+    }
+    return origin;
 }
 
 // The first move over the window marks the mouse as inside and asks Windows for a WM_MOUSELEAVE.

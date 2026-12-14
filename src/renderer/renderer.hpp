@@ -248,6 +248,8 @@ void renderer_set_vsync(RendererState* renderer, bool vsync);
 // platform's EXCLUSIVE_FULLSCREEN window mode, which makes the window cover the monitor first.
 // Taken at the next begin_frame while the window is shown and in front, and again after an
 // alt-tab (when Windows takes it away). If it fails, the game keeps running in its window.
+// Leaving happens at once and resizes the back buffers: call it between frames, as anything drawn
+// earlier in the frame is lost.
 void renderer_set_exclusive_fullscreen(RendererState* renderer, bool exclusive);
 
 // Returns whether the swap chain is in exclusive fullscreen right now.

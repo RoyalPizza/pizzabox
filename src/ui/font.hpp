@@ -13,6 +13,9 @@ struct Font
 // Builds the font's atlas texture. Returns false and logs an error on failure.
 bool font_init(Font* font, RendererState* renderer);
 
+// Frees the font's atlas texture. Drawing with the font afterwards draws nothing.
+void font_shutdown(Font* font, RendererState* renderer);
+
 // Draws text with its top-left at (x, y), each font pixel scale screen pixels wide.
 // '\n' starts a new line.
 void font_draw_text(RendererState* renderer,

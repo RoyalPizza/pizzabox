@@ -219,8 +219,8 @@ Missing features:
     Test: each update moves only its own state (158 checks).
 
 16. **Font: lowercase and non-ASCII letters.** Not platform, found here: typed text (item 6)
-    arrives correctly, but the built-in 5x7 font has only capitals, digits and some symbols, so
-    "é" or lowercase can't be drawn. The Claude Doc plans TrueType fonts (non-ASCII as a maybe).
+    arrives correctly, but the built-in 5x7 font draws lowercase as capitals and anything outside
+    ASCII as '?', so "é" can't be shown. The Claude Doc plans TrueType fonts (non-ASCII as a maybe).
     **Later.**
 
 Speed: nothing needed. Polling is free and input is already read right after the frame wait.

@@ -282,6 +282,10 @@ struct Directx11State
     // The last present showed nothing (the window is covered): the next wait sleeps instead.
     bool last_present_occluded;
 
+    // Set while end_frame scales the game image into the window: the one time drawing from the
+    // game image is right, because it isn't being drawn into.
+    bool scaling_to_window;
+
     // Set when mapping the vertex buffer fails; draws are dropped until the next frame instead
     // of retrying (and logging) once per quad.
     bool batch_map_failed;
@@ -530,6 +534,7 @@ void renderer_set_exclusive_fullscreen(RendererState* renderer, bool exclusive)
     // windowed place and size. Entering waits for begin_frame and the window being in front.
     if (!exclusive && directx11->exclusive_active && !directx11->device_lost)
     {
+        directx11_flush(directx11);
         directx11_set_fullscreen(directx11, false);
     }
 }
@@ -940,6 +945,7 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
 
     texture->smooth = smooth;
     texture->updatable = description.updatable;
+    texture->internal = false;
     texture->width = description.width;
     texture->height = description.height;
     if (slot == directx11->texture_count)
@@ -2115,6 +2121,7 @@ static RendererTextureHandle directx11_create_compressed_texture(
 
     texture->smooth = description.filter == RendererTextureFilter::SMOOTH;
     texture->updatable = false;
+    texture->internal = false;
     texture->width = description.width;
     texture->height = description.height;
     if (slot == directx11->texture_count)
@@ -2206,6 +2213,7 @@ static bool directx11_create_target_texture(Directx11State* directx11,
 
     texture->smooth = false;
     texture->updatable = false;
+    texture->internal = false;
     texture->width = width;
     texture->height = height;
     if (slot == directx11->texture_count)
@@ -2296,6 +2304,7 @@ static void directx11_release_game_image(Directx11State* directx11)
         directx11_release((IUnknown**)&entry->view);
         directx11_release((IUnknown**)&entry->texture);
         directx11_next_generation(&entry->generation, &entry->retired);
+        entry->internal = false;
     }
 
     directx11->game_texture = {};
@@ -2456,8 +2465,10 @@ static void directx11_draw_game_to_window(Directx11State* directx11)
     RendererState renderer = { directx11 };
     RendererRect target = { x, y, (float)directx11->game_width * scale,
                             (float)directx11->game_height * scale };
+    directx11->scaling_to_window = true;
     renderer_draw_texture(&renderer, directx11->game_texture, target);
     directx11_flush(directx11);
+    directx11->scaling_to_window = false;
 }
 
 // Logs and clears the D3D debug layer's messages: errors and corruption as errors, warnings as
@@ -3137,9 +3148,10 @@ static void directx11_next_generation(uint32_t* generation, bool* retired)
     *generation += 1;
 }
 
-// Whether texture_value is the game image while draws go into it (no render target set).
+// Whether texture_value is the game image while draws go into it (no render target set, and not
+// the end-of-frame copy into the window).
 static bool directx11_is_game_image(const Directx11State* directx11, uint32_t texture_value)
 {
-    return directx11->current_target.value == 0 && texture_value != 0 &&
-           texture_value == directx11->game_texture.value;
+    return !directx11->scaling_to_window && directx11->current_target.value == 0 &&
+           texture_value != 0 && texture_value == directx11->game_texture.value;
 }

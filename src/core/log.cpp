@@ -1,6 +1,7 @@
 #include "core/log.hpp"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 
 enum class LogLevel
@@ -10,8 +11,9 @@ enum class LogLevel
     ERROR,
 };
 
-// Set by log_set_quiet; the log is one per program.
+// Set by log_set_quiet, and the warnings and errors so far; the log is one per program.
 static bool log_quiet;
+static uint32_t log_problem_count;
 
 static void log_write(LogLevel level, const char* format, va_list args);
 static const char* log_level_name(LogLevel level);
@@ -40,6 +42,11 @@ void log_error(const char* format, ...)
     va_end(args);
 }
 
+uint32_t log_get_problem_count()
+{
+    return log_problem_count;
+}
+
 void log_set_quiet(bool quiet)
 {
     log_quiet = quiet;
@@ -57,6 +64,11 @@ void log_output(const char* format, ...)
 
 static void log_write(LogLevel level, const char* format, va_list args)
 {
+    if (level != LogLevel::INFO)
+    {
+        log_problem_count += 1;
+    }
+
     if (log_quiet)
     {
         return;

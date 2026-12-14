@@ -158,8 +158,8 @@ platform_set_text_input(&platform, false);   // back to play
   Japanese player presses keys during play.
 - Up to 255 bytes per frame. Once a character doesn't fit, the rest of that frame's text is
   dropped, so the text is cut cleanly.
-- The built-in font can't draw lowercase or non-ASCII letters yet: text arrives correctly but
-  can't all be shown (tasks file, item 16).
+- The built-in font draws lowercase as capitals and anything outside ASCII as '?': text arrives
+  correctly but accents and other alphabets can't be shown yet (tasks file, item 16).
 
 ## Gamepads
 

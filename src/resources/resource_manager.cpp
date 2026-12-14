@@ -20,25 +20,6 @@ constexpr int32_t PPM_MAX_NUMBER = 1 << 24;
 constexpr int32_t DECIMAL_BASE = 10;
 
 static bool resource_read_exact(FILE* file, void* data, uint64_t size);
-static bool resource_get_file_size(FILE* file, uint64_t* size);
-// Returns the file's size and leaves it at the start. 64-bit: ftell is 32-bit on Windows.
-static bool resource_get_file_size(FILE* file, uint64_t* size)
-{
-    if (_fseeki64(file, 0, SEEK_END) != 0)
-    {
-        return false;
-    }
-
-    int64_t end = _ftelli64(file);
-    if (end < 0 || _fseeki64(file, 0, SEEK_SET) != 0)
-    {
-        return false;
-    }
-
-    *size = (uint64_t)end;
-    return true;
-}
-
 static bool resource_copy_path(char* target, uint64_t target_size, const char* source);
 static bool resource_load_pack(ResourceManager* manager, const char* pack_path);
 static bool resource_load_pack_entry(ResourceManager* manager,
@@ -230,7 +211,7 @@ static bool resource_load_pack(ResourceManager* manager, const char* pack_path)
     }
 
     uint64_t file_size = 0;
-    if (!resource_get_file_size(file, &file_size))
+    if (!file_get_size(file, &file_size))
     {
         fclose(file);
         log_error("Resource pack '%s' size could not be read", pack_path);
@@ -308,7 +289,7 @@ static bool resource_load_pack_entry(ResourceManager* manager,
         return false;
     }
 
-    int64_t position = _ftelli64(file);
+    int64_t position = file_get_position(file);
     if (position < 0 || data_size > file_size - (uint64_t)position)
     {
         return false;
@@ -357,7 +338,7 @@ static bool resource_load_loose_file(ResourceManager* manager,
     }
 
     uint64_t file_size = 0;
-    if (!resource_get_file_size(file, &file_size) || file_size == 0)
+    if (!file_get_size(file, &file_size) || file_size == 0)
     {
         fclose(file);
         log_error("Loose resource '%s' is empty or unreadable", path);

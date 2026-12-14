@@ -160,6 +160,12 @@ bool font_init(Font* font, RendererState* renderer)
     return true;
 }
 
+void font_shutdown(Font* font, RendererState* renderer)
+{
+    renderer_destroy_texture(renderer, font->texture);
+    *font = {};
+}
+
 void font_draw_text(RendererState* renderer,
                     const Font& font,
                     const char* text,

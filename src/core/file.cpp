@@ -4,6 +4,7 @@
 #include <windows.h>
 #endif
 
+#include <stdint.h>
 #include <stdio.h>
 
 constexpr int FILE_MAX_WIDE_PATH = 1024;
@@ -38,6 +39,45 @@ FILE* file_open(const char* path, const char* mode)
     return file;
 #else
     return fopen(path, mode);
+#endif
+}
+
+bool file_get_size(FILE* file, uint64_t* size)
+{
+#ifdef _WIN32
+    if (_fseeki64(file, 0, SEEK_END) != 0)
+    {
+        return false;
+    }
+
+    int64_t end = _ftelli64(file);
+    if (end < 0 || _fseeki64(file, 0, SEEK_SET) != 0)
+    {
+        return false;
+    }
+#else
+    if (fseeko(file, 0, SEEK_END) != 0)
+    {
+        return false;
+    }
+
+    int64_t end = (int64_t)ftello(file);
+    if (end < 0 || fseeko(file, 0, SEEK_SET) != 0)
+    {
+        return false;
+    }
+#endif
+
+    *size = (uint64_t)end;
+    return true;
+}
+
+int64_t file_get_position(FILE* file)
+{
+#ifdef _WIN32
+    return _ftelli64(file);
+#else
+    return (int64_t)ftello(file);
 #endif
 }
 
