@@ -46,7 +46,8 @@ GameState (contains all systems)
 ## 4. Detailed Systems
 
 ### Platform System
-- Window creation, message pump, raw keyboard/mouse input.
+- Window creation, message pump, raw keyboard/mouse input (our own Win32 code).
+- Gamepads through SDL3 (gamepad part only, prebuilt static library in `lib/`); see `docs/platform.md`.
 - High-resolution timing.
 
 ### Renderer System (DirectX 11)

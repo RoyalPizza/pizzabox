@@ -5,7 +5,8 @@ if not exist bin mkdir bin
 if not exist obj mkdir obj
 
 set DEFINES=/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE
-set COMMON=/nologo /std:c++20 /W4 /WX /GR- /EHsc /MP /Isrc /Iobj\generated %DEFINES% /Fo:obj\
+rem Third-party headers (include\) are external: their warnings can't fail the build.
+set COMMON=/nologo /std:c++20 /W4 /WX /GR- /EHsc /MP /Isrc /Iobj\generated /external:I include /external:W0 %DEFINES% /Fo:obj\
 set FLAGS=%COMMON% /Zi /Od /FS /Fd:obj\
 rem Release: whole-program optimization, so calls between files can be inlined.
 if "%1"=="release" set FLAGS=%COMMON% /O2 /GL /DNDEBUG
@@ -15,7 +16,9 @@ rem Release games open no console window; the game still starts at main(). Debug
 rem console for the log. The tools always keep it.
 set GAME_LINK_FLAGS=
 if "%1"=="release" set GAME_LINK_FLAGS=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
-set LIBS=user32.lib gdi32.lib ole32.lib imm32.lib d3d11.lib dxgi.lib xaudio2.lib
+rem SDL3 (gamepads only) is prebuilt by tools\build_sdl.bat; the rest of its line is what it needs.
+set SDL_LIBS=lib\SDL3-static.lib winmm.lib oleaut32.lib version.lib uuid.lib advapi32.lib setupapi.lib shell32.lib dinput8.lib
+set LIBS=user32.lib gdi32.lib ole32.lib imm32.lib d3d11.lib dxgi.lib xaudio2.lib %SDL_LIBS%
 
 rem Shaders are compiled here, never by the game; a shader error stops the build. The engine's
 rem own shaders become obj\generated\renderer_shaders.hpp, every resources\shaders\*.hlsl a .cso

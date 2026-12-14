@@ -53,6 +53,64 @@ enum class PlatformMouseButton
 
 constexpr uint32_t PLATFORM_MOUSE_BUTTON_COUNT = (uint32_t)PlatformMouseButton::FORWARD + 1;
 
+// Gamepads (through SDL3: Xbox, PlayStation, Switch and most others). Up to four; each keeps its
+// slot while connected, and a new one takes the first free slot.
+constexpr uint32_t PLATFORM_GAMEPAD_COUNT = 4;
+
+// Buttons by position, not label: SOUTH is A on Xbox, Cross on PlayStation and B on Switch. Bind
+// by position so the layout feels the same on every controller; show the label with the type.
+enum class PlatformGamepadButton
+{
+    SOUTH,
+    EAST,
+    WEST,
+    NORTH,
+    BACK,
+    GUIDE,
+    START,
+    LEFT_STICK,
+    RIGHT_STICK,
+    LEFT_SHOULDER,
+    RIGHT_SHOULDER,
+    DPAD_UP,
+    DPAD_DOWN,
+    DPAD_LEFT,
+    DPAD_RIGHT,
+};
+
+constexpr uint32_t PLATFORM_GAMEPAD_BUTTON_COUNT = (uint32_t)PlatformGamepadButton::DPAD_RIGHT + 1;
+
+// Sticks run -1 to 1 with y positive down (like the screen), after a deadzone: within 0.2 of the
+// center they read 0, and the rest is spread over 0 to 1. Triggers run 0 to 1.
+enum class PlatformGamepadAxis
+{
+    LEFT_X,
+    LEFT_Y,
+    RIGHT_X,
+    RIGHT_Y,
+    LEFT_TRIGGER,
+    RIGHT_TRIGGER,
+};
+
+constexpr uint32_t PLATFORM_GAMEPAD_AXIS_COUNT = (uint32_t)PlatformGamepadAxis::RIGHT_TRIGGER + 1;
+
+// The controller family, for on-screen button prompts.
+enum class PlatformGamepadType
+{
+    OTHER,
+    XBOX,
+    PLAYSTATION,
+    NINTENDO,
+};
+
+struct PlatformGamepad
+{
+    bool connected;
+    PlatformGamepadType type;
+    bool button_down[PLATFORM_GAMEPAD_BUTTON_COUNT];
+    float axis[PLATFORM_GAMEPAD_AXIS_COUNT];
+};
+
 // Bytes of typed text one poll can hold, with the terminating zero. More typed in one frame is
 // dropped.
 constexpr uint32_t PLATFORM_TEXT_CAPACITY = 256;
@@ -79,6 +137,9 @@ struct PlatformInput
     // the arrows are not text: read them as keys.
     char text[PLATFORM_TEXT_CAPACITY];
     uint32_t text_length;
+
+    // Read while the window has focus; buttons read up and axes 0 while it doesn't.
+    PlatformGamepad gamepads[PLATFORM_GAMEPAD_COUNT];
 };
 
 enum class PlatformWindowMode
@@ -175,6 +236,26 @@ bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseB
 // Returns whether the window has keyboard focus. False after alt-tab or a click on another
 // window; a game may pause or mute then. Keys and buttons read as up while unfocused.
 bool platform_is_focused(const PlatformState& platform);
+
+// Returns whether button is held on gamepad index (0 to PLATFORM_GAMEPAD_COUNT - 1); false if no
+// gamepad is in that slot.
+bool platform_is_gamepad_button_down(const PlatformState& platform,
+                                     uint32_t index,
+                                     PlatformGamepadButton button);
+
+// Returns axis on gamepad index (see PlatformGamepadAxis for ranges); 0 if no gamepad is there.
+float platform_get_gamepad_axis(const PlatformState& platform,
+                                uint32_t index,
+                                PlatformGamepadAxis axis);
+
+// Rumbles gamepad index for seconds: low is the heavy (left) motor, high the light (right) one,
+// each 0 to 1. A new call replaces the last; 0, 0 stops it. Returns false if there is no gamepad
+// there or it can't rumble.
+bool platform_set_gamepad_rumble(PlatformState* platform,
+                                 uint32_t index,
+                                 float low,
+                                 float high,
+                                 float seconds);
 
 // Returns true once the window has been closed.
 bool platform_should_quit(const PlatformState& platform);

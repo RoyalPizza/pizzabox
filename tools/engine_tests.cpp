@@ -8,6 +8,10 @@
 #include "renderer/shapes.hpp"
 #include "ui/font.hpp"
 
+// The tests drive a virtual SDL gamepad, so they include SDL too (the engine only does in
+// platform/gamepad_sdl.cpp).
+#include <SDL3/SDL.h>
+
 #include <windows.h>
 #include <imm.h>
 
@@ -64,6 +68,27 @@ constexpr int32_t TEST_WINDOWED_WIDTH = 300;
 constexpr int32_t TEST_WINDOWED_HEIGHT = 200;
 constexpr int32_t TEST_LATER_WIDTH = 320;
 constexpr int32_t TEST_LATER_HEIGHT = 240;
+
+// A virtual gamepad's raw axis values (-32768 to 32767), and what they read as.
+constexpr Sint16 TEST_AXIS_FULL = 32767;
+constexpr Sint16 TEST_AXIS_INSIDE_DEADZONE = 3276;
+constexpr Sint16 TEST_AXIS_HALF = 16384;
+constexpr float TEST_AXIS_HALF_READ = 0.375f;
+constexpr float TEST_AXIS_TOLERANCE = 0.01f;
+constexpr float TEST_RUMBLE_LOW = 0.5f;
+constexpr float TEST_RUMBLE_HIGH = 1.0f;
+constexpr float TEST_RUMBLE_SECONDS = 0.1f;
+constexpr Uint16 TEST_RUMBLE_LOW_RAW = 32767;
+constexpr Uint16 TEST_RUMBLE_HIGH_RAW = 65535;
+constexpr uint32_t TEST_NO_GAMEPAD_INDEX = 7;
+
+// What the virtual gamepad was last asked to rumble.
+struct TestRumble
+{
+    bool called;
+    Uint16 low;
+    Uint16 high;
+};
 
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
@@ -203,6 +228,8 @@ static void test_text_input(TestRun* run, PlatformState* platform);
 static void test_cursor(TestRun* run, PlatformState* platform);
 static void test_window_icon(TestRun* run, const PlatformState& platform);
 static void test_window_modes(TestRun* run, PlatformState* platform, RendererState* renderer);
+static void test_gamepads(TestRun* run, PlatformState* platform);
+static bool SDLCALL test_virtual_rumble(void* userdata, Uint16 low, Uint16 high);
 static bool test_window_covers_monitor(HWND window);
 static bool test_client_size_is(HWND window, int32_t width, int32_t height);
 static bool test_cursor_clip_is_window(HWND window);
@@ -313,6 +340,7 @@ int main()
     test_cursor(&run, &platform);
     test_window_icon(&run, platform);
     test_window_modes(&run, &platform, &renderer);
+    test_gamepads(&run, &platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -785,6 +813,92 @@ static bool test_client_size_is(HWND window, int32_t width, int32_t height)
     RECT client = {};
     GetClientRect(window, &client);
     return client.right == width && client.bottom == height;
+}
+
+// A virtual SDL gamepad, attached and removed while running: buttons, sticks with the deadzone,
+// triggers, rumble, nothing read while unfocused.
+static void test_gamepads(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+    SendMessageW(window, WM_SETFOCUS, 0, 0);
+
+    TestRumble rumble = {};
+    SDL_VirtualJoystickDesc description = {};
+    SDL_INIT_INTERFACE(&description);
+    description.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    description.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    description.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    description.name = "pizzabox test gamepad";
+    description.userdata = &rumble;
+    description.Rumble = test_virtual_rumble;
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&description);
+    SDL_Joystick* joystick = id ? SDL_OpenJoystick(id) : nullptr;
+    if (!joystick)
+    {
+        test_check(run, false, "a virtual gamepad can be attached");
+        return;
+    }
+
+    platform_poll_events(platform);
+    const PlatformGamepad& pad = platform->input.gamepads[0];
+    test_check(run, pad.connected, "a gamepad connected while running takes slot 0");
+    test_check(run, !platform->input.gamepads[1].connected, "the other slots stay empty");
+
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, TEST_AXIS_FULL);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTX, TEST_AXIS_INSIDE_DEADZONE);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, TEST_AXIS_FULL);
+    platform_poll_events(platform);
+    test_check(run, platform_is_gamepad_button_down(*platform, 0, PlatformGamepadButton::SOUTH) &&
+                    !platform_is_gamepad_button_down(*platform, 0, PlatformGamepadButton::EAST),
+               "a gamepad button reads down");
+    test_check(run, platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::LEFT_X) == 1.0f,
+               "a stick pushed all the way reads 1");
+    test_check(run, platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::RIGHT_X) == 0.0f,
+               "the other stick, a little off center, is in the deadzone");
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTX, 0);
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHTY, TEST_AXIS_HALF);
+    platform_poll_events(platform);
+    float half = platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::RIGHT_Y);
+    test_check(run, fabsf(half - TEST_AXIS_HALF_READ) < TEST_AXIS_TOLERANCE,
+               "a stick halfway reads (0.5 - 0.2) / 0.8 past the deadzone");
+    float trigger = platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::RIGHT_TRIGGER);
+    test_check(run, fabsf(trigger - 1.0f) < TEST_AXIS_TOLERANCE,
+               "a trigger pulled all the way reads 1");
+
+    test_check(run, platform_set_gamepad_rumble(platform, 0, TEST_RUMBLE_LOW, TEST_RUMBLE_HIGH,
+                                                TEST_RUMBLE_SECONDS) &&
+                    rumble.called && rumble.low == TEST_RUMBLE_LOW_RAW &&
+                    rumble.high == TEST_RUMBLE_HIGH_RAW,
+               "a gamepad rumbles at the strengths asked for");
+    test_check(run, !platform_set_gamepad_rumble(platform, 1, TEST_RUMBLE_LOW, TEST_RUMBLE_HIGH,
+                                                 TEST_RUMBLE_SECONDS),
+               "an empty slot can't rumble");
+    test_check(run, !platform_is_gamepad_button_down(*platform, TEST_NO_GAMEPAD_INDEX,
+                                                     PlatformGamepadButton::SOUTH),
+               "a slot past the last reads nothing");
+
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    platform_poll_events(platform);
+    test_check(run, pad.connected &&
+                    !platform_is_gamepad_button_down(*platform, 0, PlatformGamepadButton::SOUTH) &&
+                    platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::LEFT_X) == 0.0f,
+               "an unfocused window reads the gamepad as idle");
+
+    SDL_CloseJoystick(joystick);
+    SDL_DetachVirtualJoystick(id);
+    platform_poll_events(platform);
+    test_check(run, !pad.connected, "a removed gamepad leaves its slot");
+}
+
+// The virtual gamepad's rumble: records the strengths it was given.
+static bool SDLCALL test_virtual_rumble(void* userdata, Uint16 low, Uint16 high)
+{
+    TestRumble* rumble = (TestRumble*)userdata;
+    rumble->called = true;
+    rumble->low = low;
+    rumble->high = high;
+    return true;
 }
 
 // Sends a key message as Windows would for that key.

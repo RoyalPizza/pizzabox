@@ -1,6 +1,7 @@
 #include "platform/platform.hpp"
 
 #include "core/log.hpp"
+#include "platform/gamepad_sdl.hpp"
 
 #include <windows.h>
 #include <imm.h>
@@ -276,6 +277,9 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     GetWindowPlacement(window, &windowed_placement);
     platform_set_window_mode(platform, description.window_mode);
 
+    // Without SDL the game still runs, just without gamepads.
+    gamepad_sdl_init();
+
     LARGE_INTEGER frequency = {};
     LARGE_INTEGER counter = {};
     QueryPerformanceFrequency(&frequency);
@@ -312,6 +316,8 @@ void platform_poll_events(PlatformState* platform)
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+
+    gamepad_sdl_update(&platform->input, platform->focused);
 }
 
 void platform_wait_for_events(PlatformState* platform)
@@ -519,6 +525,7 @@ double platform_get_seconds(const PlatformState& platform)
 
 void platform_shutdown(PlatformState* platform)
 {
+    gamepad_sdl_shutdown();
     platform->cursor_confined = false;
     win32_update_cursor_clip();
 

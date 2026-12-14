@@ -156,11 +156,19 @@ Missing features:
    **Reconsider later** which modes to offer and the default.
 8. **Gamepad** (4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree: the
    Claude Doc is controller first with last-used device tracking and button glyphs; the repo doc
-   only has raw keyboard and mouse. **To build with SDL3, gamepads only**: XInput sees only
+   only has raw keyboard and mouse. **Done with SDL3 3.4.22, gamepads only**: XInput sees only
    Xbox-style pads, and SDL's drivers carry years of fixes for PlayStation, Switch and other
-   controllers. SDL is built once into a static library in `lib/`; our window, keyboard and mouse
-   stay our own code (keyboard and mouse arrive as messages to the window, so SDL could only do
-   them by owning the window). **Reconsider later**: our own lean gamepad code, or SDL for the
+   controllers. Our window, keyboard and mouse stay our own code (keyboard and mouse arrive as
+   messages to the window, so SDL could only do them by owning the window).
+   `tools/build_sdl.bat` builds SDL once with Visual Studio's CMake (joystick, HIDAPI and sensor
+   only; static C runtime) into `lib/SDL3-static.lib` (10.5 MB, committed) and `include/SDL3`
+   (headers, license, revision); `build.bat` only links it. `src/platform/gamepad_sdl.cpp` is the
+   only engine file that includes SDL. 4 slots kept while connected, buttons by position
+   (SOUTH/EAST/WEST/NORTH), sticks -1..1 y down with a round 0.2 deadzone, triggers 0..1,
+   controller family (XBOX, PLAYSTATION, NINTENDO, OTHER) for prompts, rumble, hot-plug; idle
+   while unfocused. Cost: the exe grew from 0.24 to 2.0 MB, `platform_init` takes ~17 ms, a
+   poll 0.7 us. Tests drive SDL's virtual gamepad: plug in and out, buttons, deadzone, trigger,
+   rumble, focus (223 checks). Not tested with real controllers yet. **Reconsider later**: our own lean gamepad code, or SDL for the
    whole platform layer (e.g. when Linux starts).
 9. **Action mapping and pressed/released.** Docs disagree: the Claude Doc puts it in the engine
    with TOML bindings and game code only asks about actions; this file said the game layer.
