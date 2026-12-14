@@ -153,8 +153,9 @@ constexpr uint32_t TEST_MIN_RED_PERCENT = 25;
 // process must hold about what it held before. Driver and allocator memory moves by up to ~20 MB
 // on its own (measured over 300 restarts: it rises and falls but doesn't climb), so each renderer
 // round leaves 16 big textures and targets (~16 MB) for shutdown to free: a leak of them would
-// show as hundreds of MB.
-constexpr uint32_t TEST_LEAK_WARMUP = 3;
+// show as hundreds of MB. The warmup is long because the NVIDIA driver, when its GPU owns the
+// screen, adds handles over the first ~20 restarts (measured: +30, then flat for 200 more).
+constexpr uint32_t TEST_LEAK_WARMUP = 20;
 constexpr uint32_t TEST_LEAK_RENDERER_ROUNDS = 30;
 constexpr uint32_t TEST_LEAK_CONFIRM_ROUNDS = 10;
 constexpr uint32_t TEST_LEAK_PLATFORM_ROUNDS = 20;
@@ -230,6 +231,9 @@ constexpr int32_t TEST_WINDOWED_WIDTH = 300;
 constexpr int32_t TEST_WINDOWED_HEIGHT = 200;
 constexpr int32_t TEST_LATER_WIDTH = 320;
 constexpr int32_t TEST_LATER_HEIGHT = 240;
+
+// Frames the exclusive fullscreen test gives each change to settle.
+constexpr uint32_t TEST_FULLSCREEN_FRAMES = 30;
 
 // A virtual gamepad's raw axis values (-32768 to 32767), and what they read as.
 constexpr Sint16 TEST_AXIS_FULL = 32767;
@@ -442,6 +446,10 @@ static void test_text_input(TestRun* run, PlatformState* platform);
 static void test_cursor(TestRun* run, PlatformState* platform);
 static void test_window_icon(TestRun* run, const PlatformState& platform);
 static void test_window_modes(TestRun* run, PlatformState* platform, RendererState* renderer);
+static void test_exclusive_fullscreen(TestRun* run, PlatformState* platform,
+                                      RendererState* renderer);
+static bool test_bring_to_front(HWND window);
+static void test_fullscreen_frames(PlatformState* platform, RendererState* renderer);
 static void test_gamepads(TestRun* run, PlatformState* platform);
 static void test_actions(TestRun* run);
 static bool SDLCALL test_virtual_rumble(void* userdata, Uint16 low, Uint16 high);
@@ -588,6 +596,7 @@ int main(int argc, char** argv)
     test_cursor(&run, &platform);
     test_window_icon(&run, platform);
     test_window_modes(&run, &platform, &renderer);
+    test_exclusive_fullscreen(&run, &platform, &renderer);
     test_minimized_window(&run, &platform);
     test_platform_misuse(&run, &platform);
     test_message_storm(&run, &platform);
@@ -2243,13 +2252,16 @@ static void test_window_focus(TestRun* run, PlatformState* platform)
                     platform_is_mouse_button_down(*platform, PlatformMouseButton::LEFT),
                "a key and a mouse button are down before focus is lost");
 
+    // Compared with where the mouse was just before, not with the posted move: someone using
+    // the mouse can add a real move after it.
+    int32_t mouse_x = platform->input.mouse_x;
+    int32_t mouse_y = platform->input.mouse_y;
     SendMessageW(window, WM_KILLFOCUS, 0, 0);
     test_check(run, !platform_is_focused(*platform), "the window reports losing focus");
     test_check(run, !platform_is_key_down(*platform, PlatformKey::A) &&
                     !platform_is_mouse_button_down(*platform, PlatformMouseButton::LEFT),
                "losing focus lets go of keys and mouse buttons");
-    test_check(run, platform->input.mouse_x == TEST_MOUSE_X &&
-                    platform->input.mouse_y == TEST_MOUSE_Y,
+    test_check(run, platform->input.mouse_x == mouse_x && platform->input.mouse_y == mouse_y,
                "losing focus keeps the mouse position");
     ReleaseCapture();
 }
@@ -2489,6 +2501,95 @@ static void test_window_modes(TestRun* run, PlatformState* platform, RendererSta
 
     platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
     renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE);
+}
+
+// Exclusive fullscreen really takes the display (it once never did: the swap chain's waitable
+// object, and on two-GPU laptops the fast GPU not owning the screen, made DXGI refuse), gives it
+// back when the window is minimized as alt-tab does, takes it again on return, and leaves it on
+// request, all without logging a problem. Needs the window in front: on a locked screen or when
+// Windows won't allow it, only the GPU exports are checked.
+static void test_exclusive_fullscreen(TestRun* run, PlatformState* platform,
+                                      RendererState* renderer)
+{
+    HMODULE exe = GetModuleHandleW(nullptr);
+    const DWORD* nvidia = (const DWORD*)(void*)GetProcAddress(exe, "NvOptimusEnablement");
+    const int* amd =
+        (const int*)(void*)GetProcAddress(exe, "AmdPowerXpressRequestHighPerformance");
+    test_check(run, nvidia && *nvidia == 1 && amd && *amd == 1,
+               "the exe asks two-GPU laptops for the fast GPU (NVIDIA and AMD exports)");
+
+    HWND window = (HWND)platform->window_handle;
+    uint32_t problems = log_get_problem_count();
+    platform_set_window_mode(platform, PlatformWindowMode::EXCLUSIVE_FULLSCREEN);
+    renderer_set_exclusive_fullscreen(renderer, true);
+    platform_show_window(platform);
+    if (!test_bring_to_front(window))
+    {
+        log_info("The test window can't come to the front; exclusive fullscreen is not checked");
+    }
+    else
+    {
+        test_fullscreen_frames(platform, renderer);
+        test_check(run, renderer_is_exclusive_fullscreen(*renderer),
+                   "a window in front takes exclusive fullscreen");
+
+        ShowWindow(window, SW_MINIMIZE);
+        test_fullscreen_frames(platform, renderer);
+        test_check(run, !renderer_is_exclusive_fullscreen(*renderer) &&
+                        !renderer_is_device_lost(*renderer),
+                   "a minimized window gives exclusive fullscreen back and keeps running");
+
+        ShowWindow(window, SW_RESTORE);
+        bool in_front = test_bring_to_front(window);
+        test_fullscreen_frames(platform, renderer);
+        test_check(run, !in_front || renderer_is_exclusive_fullscreen(*renderer),
+                   "exclusive fullscreen is taken again on return");
+    }
+
+    renderer_set_exclusive_fullscreen(renderer, false);
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    test_fullscreen_frames(platform, renderer);
+    test_check(run, !renderer_is_exclusive_fullscreen(*renderer) &&
+                    !test_window_covers_monitor(window),
+               "leaving exclusive fullscreen gives back a window");
+
+    ShowWindow(window, SW_HIDE);
+    platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
+    platform_poll_events(platform);
+    renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE);
+    test_check(run, test_red_rect_shows(renderer), "frames draw after exclusive fullscreen");
+    test_check(run, log_get_problem_count() == problems,
+               "exclusive fullscreen and alt-tab log no problems");
+}
+
+// Brings the window to the front. Windows only lets the program the player is using do that, so
+// this one joins that program's input for the call. Returns whether the window is in front.
+static bool test_bring_to_front(HWND window)
+{
+    HWND front = GetForegroundWindow();
+    DWORD front_thread = front ? GetWindowThreadProcessId(front, nullptr) : 0;
+    DWORD own_thread = GetCurrentThreadId();
+    bool joined = front_thread != 0 && front_thread != own_thread &&
+                  AttachThreadInput(own_thread, front_thread, TRUE);
+    SetForegroundWindow(window);
+    if (joined)
+    {
+        AttachThreadInput(own_thread, front_thread, FALSE);
+    }
+    return GetForegroundWindow() == window;
+}
+
+// Runs frames the way a game does, so window and fullscreen changes settle.
+static void test_fullscreen_frames(PlatformState* platform, RendererState* renderer)
+{
+    for (uint32_t frame = 0; frame < TEST_FULLSCREEN_FRAMES; ++frame)
+    {
+        renderer_wait_for_frame(renderer);
+        platform_poll_events(platform);
+        renderer_resize(renderer, platform->width, platform->height);
+        renderer_begin_frame(renderer, RendererColor{ 0.0f, 0.0f, 0.0f, 1.0f });
+        renderer_end_frame(renderer);
+    }
 }
 
 // Returns whether the window exactly covers its monitor.

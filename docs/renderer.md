@@ -53,7 +53,17 @@ renderer_end_frame(&renderer);        // draws what's left, scales the game imag
 - A covered (occluded) window shows nothing: the loop sleeps ~16 ms a frame instead of drawing.
 - `renderer_set_exclusive_fullscreen` goes with the platform's EXCLUSIVE_FULLSCREEN window mode;
   the swap chain takes the display at `begin_frame` while the window is in front (see
-  `docs/platform.md`). No tearing flag is used while in it.
+  `docs/platform.md`). No tearing flag is used while in it. Direct3D 11 refuses exclusive
+  fullscreen to a swap chain with a waitable object, so while it is wanted the swap chain is made
+  again without one (Present then does the waiting, still at frame latency 2), and with one again
+  after. A fullscreen change while minimized (alt-tab) resizes the back buffers once the window
+  has a size again; frames aren't presented until then.
+- **Two-GPU laptops.** The renderer picks the fast GPU, but the screen is often wired to the
+  built-in one, and the NVIDIA or AMD driver gives the fast GPU the screen only to programs that
+  ask (or that it recognizes). The renderer exports `NvOptimusEnablement` and
+  `AmdPowerXpressRequestHighPerformance` to ask; without them frames go through a copy to the
+  other GPU and exclusive fullscreen is refused (`DXGI_ERROR_UNSUPPORTED`). Linking the exports
+  makes the linker write a `.lib` and `.exp` beside each exe in `bin/`; they aren't needed.
 - The full loop, with input and the two game updates, is in `docs/platform.md`.
 
 ## Coordinates, game resolution, camera
@@ -251,6 +261,11 @@ Rules that keep it fast (each was a real bug or regression):
   and `gpu` separately.
 - This laptop's GPU sometimes stalls ~0.5 s when load jumps; Godot sees it too. It inflates
   averages, so compare p99s.
+- Small scenes measure the screen, not the renderer: with the screen on and showing the window,
+  presenting puts a floor of ~0.5 ms average and ~2 ms p99 under every frame (measured
+  2026-12-14, the same before and after the two-GPU exports). The table above was measured
+  without that floor; compare `cpu` and `gpu`, and compare runs made with the screen in the same
+  state.
 
 ## Testing
 

@@ -15,6 +15,16 @@
 #include <stdio.h>
 #include <string.h>
 
+// On laptops with two GPUs the screen is often wired to the built-in one, and the NVIDIA or AMD
+// driver gives the fast GPU the screen only for programs that ask with these exports (or that it
+// recognizes). Without them the fast GPU renders through a copy to the other GPU, and exclusive
+// fullscreen is refused (DXGI_ERROR_UNSUPPORTED). They must be in the exe, which links this file.
+extern "C"
+{
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 // One quad batcher: every draw call writes a quad (4 vertices) straight into the mapped GPU
 // vertex buffer. The batch is unmapped and drawn with one DrawIndexed when it is full, when a
 // ninth texture is needed, or at the end of the frame. Up to BATCH_TEXTURE_SLOTS textures are
@@ -282,6 +292,10 @@ struct Directx11State
     // The last present showed nothing (the window is covered): the next wait sleeps instead.
     bool last_present_occluded;
 
+    // Fullscreen changed while the window had no size (minimized by alt-tab): the back buffers
+    // must be resized before the next present, so frames aren't presented until it has one.
+    bool resize_pending;
+
     // Set while end_frame scales the game image into the window: the one time drawing from the
     // game image is right, because it isn't being drawn into.
     bool scaling_to_window;
@@ -352,8 +366,10 @@ static IDXGIAdapter1* directx11_find_fast_adapter();
 static bool directx11_create_device(Directx11State* directx11);
 static bool directx11_create_swap_chain(Directx11State* directx11, HWND window);
 static bool directx11_resize_swap_chain(Directx11State* directx11, int32_t width, int32_t height);
+static bool directx11_match_swap_chain(Directx11State* directx11);
 static void directx11_update_fullscreen(Directx11State* directx11);
 static void directx11_set_fullscreen(Directx11State* directx11, bool exclusive);
+static void directx11_resize_after_fullscreen_change(Directx11State* directx11);
 static void directx11_fail(Directx11State* directx11, const char* what);
 static void directx11_next_generation(uint32_t* generation, bool* retired);
 static bool directx11_is_game_image(const Directx11State* directx11, uint32_t texture_value);
@@ -556,7 +572,9 @@ void renderer_wait_for_frame(RendererState* renderer)
         return;
     }
 
-    if (!directx11->presented_since_wait || directx11->device_lost)
+    // Without a waitable object (while exclusive fullscreen is wanted), Present does the waiting.
+    if (!directx11->presented_since_wait || directx11->device_lost ||
+        !directx11->frame_latency_waitable)
     {
         return;
     }
@@ -1525,6 +1543,14 @@ void renderer_end_frame(RendererState* renderer)
         flags = DXGI_PRESENT_ALLOW_TEARING;
     }
 
+    // Presenting before the resize a fullscreen change needs fails, so the frame is dropped and
+    // the next wait sleeps, as for a covered window.
+    if (directx11->resize_pending)
+    {
+        directx11->last_present_occluded = true;
+        return;
+    }
+
     // Only a present that queued a frame signals the waitable object later. An occluded window
     // (covered, or exclusive fullscreen lost) shows nothing: the next wait sleeps instead.
     HRESULT result = directx11->swap_chain->Present(sync_interval, flags);
@@ -1701,7 +1727,13 @@ static bool directx11_create_swap_chain(Directx11State* directx11, HWND window)
         swap_chain_description.Scaling = DXGI_SCALING_STRETCH;
         swap_chain_description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
-        directx11->swap_chain_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        // Direct3D 11 can't enter exclusive fullscreen with a waitable object (DXGI refuses with
+        // DXGI_ERROR_INVALID_CALL), so the swap chain is made without one while it is wanted.
+        directx11->swap_chain_flags = 0;
+        if (!directx11->exclusive_wanted)
+        {
+            directx11->swap_chain_flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        }
         if (directx11->tearing_supported)
         {
             directx11->swap_chain_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
@@ -1722,17 +1754,30 @@ static bool directx11_create_swap_chain(Directx11State* directx11, HWND window)
                                             (void**)&directx11->swap_chain);
     }
 
-    if (SUCCEEDED(result))
+    bool waitable =
+        (directx11->swap_chain_flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+    if (SUCCEEDED(result) && waitable)
     {
         result = directx11->swap_chain->SetMaximumFrameLatency(MAX_FRAME_LATENCY);
-    }
-
-    if (SUCCEEDED(result))
-    {
-        directx11->frame_latency_waitable = directx11->swap_chain->GetFrameLatencyWaitableObject();
-        if (!directx11->frame_latency_waitable)
+        if (SUCCEEDED(result))
         {
-            result = E_FAIL;
+            directx11->frame_latency_waitable =
+                directx11->swap_chain->GetFrameLatencyWaitableObject();
+            if (!directx11->frame_latency_waitable)
+            {
+                result = E_FAIL;
+            }
+        }
+    }
+    else if (SUCCEEDED(result))
+    {
+        // Without a waitable object, Present blocks instead once MAX_FRAME_LATENCY frames queue.
+        IDXGIDevice1* dxgi_device1 = nullptr;
+        result = dxgi_device->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dxgi_device1);
+        if (SUCCEEDED(result))
+        {
+            result = dxgi_device1->SetMaximumFrameLatency(MAX_FRAME_LATENCY);
+            dxgi_device1->Release();
         }
     }
 
@@ -3076,14 +3121,16 @@ static void directx11_update_fullscreen(Directx11State* directx11)
 
     bool was_active = directx11->exclusive_active;
     directx11->exclusive_active = fullscreen != FALSE;
-    if (was_active != directx11->exclusive_active)
+    if (!directx11->exclusive_active && !directx11_match_swap_chain(directx11))
     {
-        RECT client = {};
-        GetClientRect(directx11->window, &client);
-        if (client.right > 0 && client.bottom > 0 &&
-            !directx11_resize_swap_chain(directx11, client.right, client.bottom))
+        directx11_fail(directx11, "Making the swap chain again");
+        return;
+    }
+    if (was_active != directx11->exclusive_active || directx11->resize_pending)
+    {
+        directx11_resize_after_fullscreen_change(directx11);
+        if (directx11->device_lost)
         {
-            directx11_fail(directx11, "Resizing after a fullscreen change");
             return;
         }
     }
@@ -3115,13 +3162,48 @@ static void directx11_set_fullscreen(Directx11State* directx11, bool exclusive)
     }
 
     directx11->exclusive_active = exclusive;
+    directx11_resize_after_fullscreen_change(directx11);
+}
+
+// DXGI requires the back buffers resized after every fullscreen change. A window with no size
+// (minimized) waits until it has one again; nothing is presented until then.
+static void directx11_resize_after_fullscreen_change(Directx11State* directx11)
+{
     RECT client = {};
     GetClientRect(directx11->window, &client);
-    if (client.right > 0 && client.bottom > 0 &&
+    directx11->resize_pending = client.right <= 0 || client.bottom <= 0;
+    if (!directx11->resize_pending &&
         !directx11_resize_swap_chain(directx11, client.right, client.bottom))
     {
         directx11_fail(directx11, "Resizing after a fullscreen change");
     }
+}
+
+// Makes the swap chain again when it has a waitable object and exclusive fullscreen is wanted, or
+// lacks one and it isn't (see directx11_create_swap_chain). Called only while windowed.
+static bool directx11_match_swap_chain(Directx11State* directx11)
+{
+    bool has_waitable = directx11->frame_latency_waitable != nullptr;
+    if (has_waitable != directx11->exclusive_wanted)
+    {
+        return true;
+    }
+
+    // A window can have only one flip-model swap chain, so the old one must be fully destroyed
+    // (nothing bound, released, and the context flushed) before the new one is made.
+    directx11->context->OMSetRenderTargets(0, nullptr, nullptr);
+    directx11_release((IUnknown**)&directx11->render_target);
+    if (directx11->frame_latency_waitable)
+    {
+        CloseHandle(directx11->frame_latency_waitable);
+        directx11->frame_latency_waitable = nullptr;
+    }
+    directx11_release((IUnknown**)&directx11->swap_chain);
+    directx11->context->Flush();
+    directx11->presented_since_wait = false;
+
+    return directx11_create_swap_chain(directx11, directx11->window) &&
+           directx11_create_render_target(directx11);
 }
 
 // Stops the renderer after a failure it can't recover from (the back buffer or game image is

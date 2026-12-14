@@ -265,6 +265,12 @@ for input lag is the renderer's frame latency (2 frames).
 - The tests link the game's icon and include SDL for the virtual gamepad.
 - Real-app checks: start `bin/pizzabox.exe` and post messages to its window (Escape quits through
   the QUIT action; F11 cycles window modes). Hold posted keys longer than a frame.
-- **Not checked yet (need a person at the machine):** entering exclusive fullscreen (a locked
-  screen lets no window come to the front), real controllers (Xbox, PlayStation, Switch, the
-  8BitDo pads), frame pacing with vsync (a locked screen shows no frames).
+- **Exclusive fullscreen** (needs the window in front, so it is skipped on a locked screen): it
+  is really taken, given back when the window is minimized as alt-tab does, taken again on
+  return and left on request, logging nothing; the exe has the two-GPU exports. Checked by hand
+  on the demo (2026-12-14): F11 twice gives exclusive fullscreen (Windows reports a Direct3D
+  fullscreen program), alt-tab minimizes, returning takes it again, F11 goes back to the window.
+- **Frame pacing with vsync** (measured 2026-12-14, 120 Hz screen, 600 frames each): windowed,
+  borderless and exclusive all hold 8.33 ms a frame, p99 under 9 ms, no missed frames.
+- **Not checked yet (need a person at the machine):** real controllers (Xbox, PlayStation,
+  Switch, the 8BitDo pads).

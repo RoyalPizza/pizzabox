@@ -93,6 +93,34 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 25: Exclusive Fullscreen Never Worked
+**Status:** Done (2026-12-14). Found by testing with the screen unlocked; details in
+`docs/renderer.md` (frame loop and two-GPU laptops).
+
+- Asking for exclusive fullscreen always failed quietly, and the game stayed in a borderless
+  window. Two causes. Direct3D 11 refuses exclusive fullscreen to a swap chain with a waitable
+  object (`DXGI_ERROR_INVALID_CALL`), so the swap chain is now made again without one while
+  exclusive is wanted. And on this two-GPU laptop the screen belongs to the Intel GPU unless the program
+  asks NVIDIA for it (`DXGI_ERROR_UNSUPPORTED`), so the exe now exports
+  `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance`.
+- Alt-tab out of exclusive fullscreen then logged a Present error every frame while minimized
+  (DXGI wants the back buffers resized first, and a minimized window has no size). The resize
+  now waits for the window to have a size, and nothing is presented until then.
+- Tests (376 checks): exclusive fullscreen is really taken, given back when minimized, taken
+  again and left, logging nothing; the exe has both exports. The test was checked against the
+  old code (it fails). Skipped when the window can't come to the front (locked screen).
+- Test fixes: the renderer leak test warms up 20 restarts instead of 3 (with the exports, the
+  NVIDIA driver adds ~30 handles over the first ~20 restarts, then stays flat for 200 more:
+  measured; 500 plain restarts are flat at 307 handles). The focus test compares the mouse with
+  where it was just before, since someone using the mouse can add a real move.
+- Measured with the screen unlocked: vsync frame pacing is exact (8.33 ms at 120 Hz in windowed,
+  borderless and exclusive, p99 under 9 ms, no missed frames). The demo: F11 twice gives exclusive
+  fullscreen, alt-tab minimizes and returning takes it again, Escape quits with code 0.
+- Benchmark: small scenes now show a ~2 ms p99 floor from presenting to a live screen; the
+  last commit measured the same, so it isn't this change (see `docs/renderer.md`, Performance).
+- Checked: Debug and Release (Release run 3 times), 200 chaos seeds in Debug, the suite under
+  AddressSanitizer.
+
 ## Goal 24: Overnight Testing Of Platform, Renderer And What They Use
 **Status:** Done (2026-12-14, overnight). 153 checks at the start of Goal 23, 369 now.
 
@@ -152,7 +180,8 @@ flat, window drawing throughout, clean exit); 300 renderer restarts (memory boun
 full suite under AddressSanitizer; MSVC `/analyze` (only false alarms left).
 
 Still needs a person at the machine (the screen was locked all night): entering exclusive
-fullscreen, real controllers, frame pacing with vsync.
+fullscreen, real controllers, frame pacing with vsync. Exclusive fullscreen and vsync pacing
+were checked the next morning: see Goal 25.
 
 ## Goal 23: Platform Layer Audit
 **Status:** Done (2026-12-14). How it all works: `docs/platform.md`. Items marked **Reconsider later** are listed under Open Decisions.
@@ -160,7 +189,7 @@ fullscreen, real controllers, frame pacing with vsync.
 Measured (Release, 2026-12-14): an empty message poll costs 0.005 us, and each queued message
 0.67 us (real mice merge their moves, so a queue that long doesn't happen). QPC ticks are 100 ns.
 `Sleep(1)` takes 14.8 ms; a high-resolution waitable timer asked for 0.5 ms takes 1.25 ms.
-Frame pacing with vsync is not measured yet: the screen was locked, so nothing was displayed.
+Frame pacing with vsync was measured later (Goal 25): exact, 8.33 ms at 120 Hz.
 
 Bugs and reliability:
 
@@ -211,9 +240,8 @@ Missing features:
    taken at `begin_frame` while the window is shown and in front, again after alt-tab; no tearing
    flag while in it; left before the swap chain is released; the window minimizes when focus is
    lost (like a console pausing on its home menu). The demo cycles the modes with F11. Tests: the
-   modes, borders, sizes, a hidden window not taking the display (211 checks). **Not verified:**
-   actually entering exclusive fullscreen; the screen was locked, so no window could come to the
-   front (borderless measured: 1920x1080, then back to 1280x720).
+   modes, borders, sizes, a hidden window not taking the display (211 checks). Entering it never
+   actually worked until Goal 25 (borderless measured: 1920x1080, then back to 1280x720).
    **Reconsider later** which modes to offer and the default.
 8. **Gamepad** (4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree: the
    Claude Doc is controller first with last-used device tracking and button glyphs; the repo doc
@@ -418,9 +446,8 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 - **Platform, to reconsider later (Goal 23)**: which window modes to offer and the default (7);
   SDL for gamepads against our own lean code or SDL for the whole platform layer (8); raw mouse
   (12); a frame cap (13); a font with lowercase and non-ASCII letters (16).
-- **Platform, needs a person at the machine**: entering exclusive fullscreen (F11 twice in the
-  demo), real controllers (Xbox, PlayStation, Switch, the 8BitDo pads), and frame pacing with
-  vsync. The screen was locked during Goal 23, so none of these could be checked.
+- **Platform, needs a person at the machine**: real controllers (Xbox, PlayStation, Switch, the
+  8BitDo pads). Exclusive fullscreen and vsync pacing were checked in Goal 25.
 - **BC7 encoder**: the renderer loads BC1/BC3/BC7, but nothing compresses art yet. Pick a build-time encoder library (e.g. bc7enc_rdo, or Microsoft's DirectXTex) or skip compression.
 - **Vulkan backend**: on hold until there is a Linux machine. The shader tool would also emit SPIR-V.
 - **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file. More pressing now: Release builds have no console (Goal 23, item 5), so their logs go nowhere.
