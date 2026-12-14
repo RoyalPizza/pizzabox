@@ -51,6 +51,11 @@ struct RendererDescription
     int32_t game_height;
     RendererScaleMode scale_mode = RendererScaleMode::INTEGER;
 
+    // Blend, filter and anti-alias in linear light instead of on sRGB numbers: half-transparent
+    // things, glows and soft edges come out as bright as they should (HD art). Colors are still
+    // given in sRGB; opaque, unblended pixels look the same either way. Off by default.
+    bool gamma_correct = false;
+
     // Anti-aliasing for the game image: 1 is off (the default; upright pixel art doesn't need
     // it), 2, 4 or 8 smooth the edges of rotated sprites, triangles and meshes. Falls back to 1
     // with a warning if the GPU can't do it. Render targets made by the game are not

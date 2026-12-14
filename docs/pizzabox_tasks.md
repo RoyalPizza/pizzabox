@@ -93,6 +93,12 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 20: Gamma-Correct Rendering (Opt-In)
+**Status:** Done.
+
+- `RendererDescription.gamma_correct` (default false). Textures, render targets, the game image and the anti-aliased image use `R8G8B8A8_UNORM_SRGB`; the flip-model back buffer stays UNORM but is written through an sRGB view. The vertex shader converts sRGB vertex colors to linear; clear colors are converted on the CPU.
+- Tests (with 4x anti-aliasing on too): opaque texture, vertex, clear and render target colors unchanged; half-transparent white ~188 instead of 128; SMOOTH filtering in linear light (148 checks).
+
 ## Goal 19: Updatable Textures
 **Status:** Done.
 

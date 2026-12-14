@@ -107,6 +107,14 @@ constexpr uint32_t MIN_PARTIAL_PIXELS = 20;
 constexpr uint32_t BLUE_PIXEL = 0xffff0000;
 constexpr uint32_t BLUE_PIXELS[] = { BLUE_PIXEL, BLUE_PIXEL };
 
+// Gamma tests: half of white's light is 0.5 linear, which sRGB stores as about 188 of 255
+// (plain blending on sRGB numbers gives 128).
+constexpr uint8_t LINEAR_HALF_LOW = 180;
+constexpr uint8_t LINEAR_HALF_HIGH = 195;
+constexpr uint8_t SRGB_HALF = 128;
+constexpr int32_t ROUNDING = 1;
+constexpr uint32_t WHITE_BLACK_ACROSS[] = { 0xffffffff, 0xff000000 };
+
 // The mask: white on the left keeps, black on the right cuts.
 constexpr uint32_t WHITE_BLACK_PIXELS[] = { 0xffffffff, 0xff000000 };
 
@@ -153,6 +161,7 @@ static void test_smooth_textures(TestRun* run, RendererState* renderer);
 static void test_shader_textures(TestRun* run, RendererState* renderer);
 static void test_meshes(TestRun* run, RendererState* renderer);
 static void test_shapes(TestRun* run, RendererState* renderer);
+static bool test_channel_near(uint8_t value, uint8_t wanted);
 static void test_texture_updates(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run,
                              RendererState* renderer,
@@ -162,6 +171,9 @@ static bool test_restart_renderer(RendererState* renderer,
                                   const PlatformState& platform,
                                   uint32_t multisample_count);
 static void test_anti_aliasing(TestRun* run,
+                               RendererState* renderer,
+                               const PlatformState& platform);
+static void test_gamma_correct(TestRun* run,
                                RendererState* renderer,
                                const PlatformState& platform);
 static void test_camera_math(TestRun* run);
@@ -217,6 +229,7 @@ int main()
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
     test_anti_aliasing(&run, &renderer, platform);
+    test_gamma_correct(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
 
@@ -1668,4 +1681,91 @@ static void test_texture_updates(TestRun* run, RendererState* renderer)
     renderer_destroy_texture(renderer, fixed);
     renderer_destroy_texture(renderer, smooth);
     renderer_destroy_texture(renderer, canvas);
+}
+
+static bool test_channel_near(uint8_t value, uint8_t wanted)
+{
+    int32_t difference = (int32_t)value - (int32_t)wanted;
+    return difference >= -ROUNDING && difference <= ROUNDING;
+}
+
+static void test_gamma_correct(TestRun* run,
+                               RendererState* renderer,
+                               const PlatformState& platform)
+{
+    renderer_shutdown(renderer);
+
+    RendererDescription description = {};
+    description.native_window = platform.window_handle;
+    description.width = WINDOW_SIZE;
+    description.height = WINDOW_SIZE;
+    description.gamma_correct = true;
+    description.multisample_count = ANTI_ALIASING_SAMPLES;
+
+    bool started = renderer_init(renderer, description);
+    test_check(run, started, "the renderer starts with gamma correction and anti-aliasing");
+    if (!started)
+    {
+        return;
+    }
+
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererTextureDescription across_description = { 2, 1, RED_GREEN_PIXELS };
+    RendererTextureHandle across = renderer_create_texture(renderer, across_description);
+    RendererTextureDescription ramp_description = { 2, 1, WHITE_BLACK_ACROSS };
+    ramp_description.filter = RendererTextureFilter::SMOOTH;
+    RendererTextureHandle ramp = renderer_create_texture(renderer, ramp_description);
+    RendererTextureHandle target = renderer_create_render_target(renderer, TARGET_SIZE,
+                                                                 TARGET_SIZE);
+
+    // Into a render target: an opaque mid grey, read back through it later.
+    renderer_begin_frame(renderer, RendererColor{ 0.5f, 0.5f, 0.5f });
+    renderer_set_render_target(renderer, target);
+    renderer_clear(renderer, RendererColor{ 0.5f, 0.5f, 0.5f });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+
+    // Row 0: the red/green texture (opaque) and half-transparent white over black.
+    // Row 1: an opaque grey vertex color, the grey render target.
+    // Row 2: the SMOOTH white-to-black ramp across the whole width.
+    // Row 3: the clear color shows.
+    renderer_draw_texture(renderer, across, RendererRect{ 0, 0, 2 * SQUARE_SIZE, SQUARE_SIZE });
+    renderer_draw_rect(renderer, test_square(2, 0), RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(2, 0), RendererColor{ 1, 1, 1, 0.5f });
+    renderer_draw_rect(renderer, test_square(0, 1), RendererColor{ 0.5f, 0.5f, 0.5f });
+    renderer_draw_texture(renderer, target, test_square(1, 1));
+    RendererRect ramp_row = { 0, 2 * SQUARE_SIZE, (float)WINDOW_SIZE, SQUARE_SIZE };
+    renderer_draw_texture(renderer, ramp, ramp_row);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    int32_t size = (int32_t)SQUARE_SIZE;
+    const uint8_t* half_white = pixels.data() + (SQUARE_CENTER * WINDOW_SIZE + 2 * size +
+                                                 SQUARE_CENTER) * RGBA_BYTES_PER_PIXEL;
+    const uint8_t* grey = pixels.data() + ((size + SQUARE_CENTER) * WINDOW_SIZE + SQUARE_CENTER) *
+                                              RGBA_BYTES_PER_PIXEL;
+    const uint8_t* target_grey = pixels.data() + ((size + SQUARE_CENTER) * WINDOW_SIZE + size +
+                                                  SQUARE_CENTER) * RGBA_BYTES_PER_PIXEL;
+    const uint8_t* ramp_middle = pixels.data() + ((2 * size + SQUARE_CENTER) * WINDOW_SIZE +
+                                                  WINDOW_SIZE / 2 - 1) * RGBA_BYTES_PER_PIXEL;
+    const uint8_t* clear = pixels.data() + ((3 * size + SQUARE_CENTER) * WINDOW_SIZE +
+                                            SQUARE_CENTER) * RGBA_BYTES_PER_PIXEL;
+
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, green),
+               "with gamma correction, opaque texture colors are unchanged");
+    test_check(run, captured && test_channel_near(grey[0], SRGB_HALF) &&
+                        test_channel_near(clear[0], SRGB_HALF) &&
+                        test_channel_near(target_grey[0], SRGB_HALF),
+               "with gamma correction, vertex, clear and render target colors are unchanged");
+    test_check(run, captured && half_white[0] >= LINEAR_HALF_LOW &&
+                        half_white[0] <= LINEAR_HALF_HIGH,
+               "with gamma correction, half-transparent white is half the light, not 128");
+    test_check(run, captured && ramp_middle[0] >= LINEAR_HALF_LOW - 8 &&
+                        ramp_middle[0] <= LINEAR_HALF_HIGH,
+               "with gamma correction, SMOOTH filtering blends light, not sRGB numbers");
+
+    renderer_destroy_texture(renderer, target);
+    renderer_destroy_texture(renderer, ramp);
+    renderer_destroy_texture(renderer, across);
 }

@@ -68,6 +68,12 @@ constexpr float COLOR_CHANNEL_MAX = 255.0f;
 constexpr uint32_t CHANNEL_MAX = 255;
 constexpr uint32_t CHANNEL_HALF = 127;
 constexpr uint32_t ALPHA_BYTE = 3;
+
+// The sRGB curve: a straight line near black, a 2.4 power above.
+constexpr float SRGB_LINEAR_LIMIT = 0.04045f;
+constexpr float SRGB_LINEAR_SLOPE = 12.92f;
+constexpr float SRGB_OFFSET = 0.055f;
+constexpr float SRGB_GAMMA = 2.4f;
 constexpr uint32_t PREMULTIPLY_SCRATCH_BYTES = 256 * 1024;
 constexpr uint32_t GREEN_SHIFT = 8;
 constexpr uint32_t BLUE_SHIFT = 16;
@@ -117,7 +123,10 @@ struct Directx11View
 
     // Bit n set: texture slot n of this batch is a SMOOTH texture.
     uint32_t smooth_slot_mask;
-    float unused[2];
+
+    // 1 with gamma correction: the vertex shader turns sRGB vertex colors into linear light.
+    float gamma_correct;
+    float unused;
 };
 
 // A shader slot; the generation works like a texture's.
@@ -215,6 +224,10 @@ struct Directx11State
     int32_t width;
     int32_t height;
     bool vsync;
+
+    // Textures and render targets are sRGB (read as linear light) with gamma correction.
+    bool gamma_correct;
+    DXGI_FORMAT texture_format;
 
     // The game resolution. With a fixed one, frames are drawn into game_texture and scaled up into
     // the back buffer at the end; otherwise it follows the window and frames go straight to the
@@ -356,6 +369,7 @@ static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
                                                uint32_t* slot);
 static void directx11_flush(Directx11State* directx11);
 static uint32_t directx11_pack_color(RendererColor color);
+static void directx11_linear_clear_color(const Directx11State* directx11, float* rgba);
 static LONG directx11_clamp_pixel(float value, int32_t size);
 static uint32_t directx11_pack_channel(float value);
 static bool directx11_check_result(Directx11State* directx11, HRESULT result, const char* action);
@@ -369,6 +383,9 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     directx11->width = description.width;
     directx11->height = description.height;
     directx11->vsync = description.vsync;
+    directx11->gamma_correct = description.gamma_correct;
+    directx11->texture_format = description.gamma_correct ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                          : DXGI_FORMAT_R8G8B8A8_UNORM;
     directx11->fixed_game_size = description.game_width > 0 && description.game_height > 0;
     directx11->scale_mode = description.scale_mode;
     directx11->sample_count = description.multisample_count > 1 ? description.multisample_count
@@ -545,6 +562,7 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 
     ID3D11RenderTargetView* target = directx11_current_target_view(directx11);
     directx11_bind_pipeline(directx11, target, directx11->game_width, directx11->game_height);
+    directx11_linear_clear_color(directx11, clear_rgba);
     directx11->context->ClearRenderTargetView(target, clear_rgba);
 }
 
@@ -612,6 +630,7 @@ void renderer_set_render_target(RendererState* renderer, RendererTextureHandle t
     Directx11View view = directx11_screen_view(width, height);
     view.multiply_blend = directx11->batch_view.multiply_blend;
     view.smooth_slot_mask = directx11->batch_view.smooth_slot_mask;
+    view.gamma_correct = directx11->batch_view.gamma_correct;
     directx11->batch_view = view;
 
     directx11_bind_pipeline(directx11, directx11_current_target_view(directx11), width, height);
@@ -621,6 +640,7 @@ void renderer_clear(RendererState* renderer, RendererColor color)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
     float rgba[] = { color.red, color.green, color.blue, color.alpha };
+    directx11_linear_clear_color(directx11, rgba);
 
     directx11_flush(directx11);
     directx11->context->ClearRenderTargetView(directx11_current_target_view(directx11), rgba);
@@ -785,7 +805,7 @@ RendererTextureHandle renderer_create_texture(RendererState* renderer,
     texture_description.Height = (UINT)description.height;
     texture_description.MipLevels = smooth ? 0 : 1;
     texture_description.ArraySize = 1;
-    texture_description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_description.Format = directx11->texture_format;
     texture_description.SampleDesc.Count = 1;
     bool writable = smooth || description.updatable;
     texture_description.Usage = writable ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
@@ -1626,8 +1646,14 @@ static bool directx11_create_render_target(Directx11State* directx11)
         return false;
     }
 
+    // With gamma correction the back buffer stays plain RGBA (flip-model swap chains require it)
+    // but is written through an sRGB view, which encodes the linear colors.
+    D3D11_RENDER_TARGET_VIEW_DESC view_description = {};
+    view_description.Format = directx11->texture_format;
+    view_description.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+
     result = directx11->device->CreateRenderTargetView(back_buffer,
-                                                       nullptr,
+                                                       &view_description,
                                                        &directx11->render_target);
     back_buffer->Release();
 
@@ -1915,7 +1941,7 @@ static bool directx11_create_target_texture(Directx11State* directx11,
     description.Height = (UINT)height;
     description.MipLevels = 1;
     description.ArraySize = 1;
-    description.Format = BACK_BUFFER_FORMAT;
+    description.Format = directx11->texture_format;
     description.SampleDesc.Count = 1;
     description.Usage = D3D11_USAGE_DEFAULT;
     description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -1966,7 +1992,7 @@ static void directx11_check_sample_count(Directx11State* directx11)
     }
 
     UINT quality_levels = 0;
-    HRESULT result = directx11->device->CheckMultisampleQualityLevels(BACK_BUFFER_FORMAT,
+    HRESULT result = directx11->device->CheckMultisampleQualityLevels(directx11->texture_format,
                                                                       directx11->sample_count,
                                                                       &quality_levels);
     if (FAILED(result) || quality_levels == 0)
@@ -2004,7 +2030,7 @@ static bool directx11_create_game_image(Directx11State* directx11)
     description.Height = (UINT)directx11->game_height;
     description.MipLevels = 1;
     description.ArraySize = 1;
-    description.Format = BACK_BUFFER_FORMAT;
+    description.Format = directx11->texture_format;
     description.SampleDesc.Count = directx11->sample_count;
     description.Usage = D3D11_USAGE_DEFAULT;
     description.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -2050,7 +2076,7 @@ static void directx11_resolve_game_image(Directx11State* directx11)
 
     Directx11Texture* entry = directx11_find_texture(directx11, directx11->game_texture);
     directx11->context->ResolveSubresource(entry->texture, 0, directx11->msaa_texture, 0,
-                                           BACK_BUFFER_FORMAT);
+                                           directx11->texture_format);
 }
 
 // The view draws go into: the current render target, else the game image (the game texture with
@@ -2098,6 +2124,7 @@ static void directx11_set_view(Directx11State* directx11, const Directx11View& v
     Directx11View next = view;
     next.multiply_blend = directx11->batch_view.multiply_blend;
     next.smooth_slot_mask = directx11->batch_view.smooth_slot_mask;
+    next.gamma_correct = directx11->batch_view.gamma_correct;
 
     if (memcmp(&next, &directx11->batch_view, sizeof(next)) == 0)
     {
@@ -2539,6 +2566,7 @@ static void directx11_flush(Directx11State* directx11)
     }
 
     directx11->batch_view.smooth_slot_mask = smooth_slot_mask;
+    directx11->batch_view.gamma_correct = directx11->gamma_correct ? 1.0f : 0.0f;
 
     // Drawing with another batch's view or parameters would be wrong; drop the batch instead.
     bool uploaded = directx11_upload_constants(directx11, directx11->view_buffer,
@@ -2587,6 +2615,24 @@ static uint32_t directx11_pack_color(RendererColor color)
            (directx11_pack_channel(color.green) << GREEN_SHIFT) |
            (directx11_pack_channel(color.blue) << BLUE_SHIFT) |
            (directx11_pack_channel(color.alpha) << ALPHA_SHIFT);
+}
+
+// Clear colors are given in sRGB; with gamma correction the target holds linear light, so the
+// color is converted (the same formula as the shader's srgb_to_linear).
+static void directx11_linear_clear_color(const Directx11State* directx11, float* rgba)
+{
+    if (!directx11->gamma_correct)
+    {
+        return;
+    }
+
+    for (uint32_t channel = 0; channel < ALPHA_BYTE; ++channel)
+    {
+        float value = rgba[channel];
+        rgba[channel] = value <= SRGB_LINEAR_LIMIT
+                            ? value / SRGB_LINEAR_SLOPE
+                            : powf((value + SRGB_OFFSET) / (1.0f + SRGB_OFFSET), SRGB_GAMMA);
+    }
 }
 
 // Rounds a pixel edge to a whole pixel inside 0..size.
