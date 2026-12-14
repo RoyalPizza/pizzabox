@@ -93,6 +93,13 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 18: Debug Shapes
+**Status:** Done.
+
+- `renderer/shapes.hpp`: `shapes_draw_line`, `shapes_draw_rect_outline`, `shapes_draw_circle`, `shapes_draw_circle_outline`. Built on `renderer_draw_rect` / `renderer_draw_mesh`, so they batch and follow camera, blend mode, shader, scissor and render target; circles use about one segment per 4 pixels of edge (12 to 64).
+- Demo: F1 toggles outlines, a ring and a line to the mouse.
+- Tests read back lines, a diagonal, an outline, a circle and a ring, and check they batch (135 checks).
+
 ## Goal 17: Anti-Aliasing (Opt-In)
 **Status:** Done.
 

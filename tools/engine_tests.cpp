@@ -4,6 +4,7 @@
 #include "platform/platform.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
+#include "renderer/shapes.hpp"
 #include "ui/font.hpp"
 
 #include <stdint.h>
@@ -147,6 +148,7 @@ static void test_render_targets(TestRun* run, RendererState* renderer);
 static void test_smooth_textures(TestRun* run, RendererState* renderer);
 static void test_shader_textures(TestRun* run, RendererState* renderer);
 static void test_meshes(TestRun* run, RendererState* renderer);
+static void test_shapes(TestRun* run, RendererState* renderer);
 static void test_fit_scaling(TestRun* run,
                              RendererState* renderer,
                              const PlatformState& platform);
@@ -204,6 +206,7 @@ int main()
     test_smooth_textures(&run, &renderer);
     test_shader_textures(&run, &renderer);
     test_meshes(&run, &renderer);
+    test_shapes(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_fit_scaling(&run, &renderer, platform);
@@ -1540,4 +1543,53 @@ static void test_anti_aliasing(TestRun* run,
     started = test_restart_renderer(renderer, platform, IMPOSSIBLE_SAMPLES);
     test_check(run, started && test_count_partial_pixels(renderer) == 0,
                "an impossible anti-aliasing count falls back to none");
+}
+
+static void test_shapes(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererColor red_color = { 1, 0, 0 };
+    RendererColor green_color = { 0, 1, 0 };
+    float thickness = 2.0f;
+
+    // Top half: a horizontal line along y = 4, a diagonal across the first square, and an
+    // outlined square. Bottom half: a filled circle and a ring.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    shapes_draw_line(renderer, RendererPoint{ 16, 4 }, RendererPoint{ 48, 4 }, thickness,
+                     red_color);
+    shapes_draw_line(renderer, RendererPoint{ 0, 0 }, RendererPoint{ 16, 16 }, thickness,
+                     green_color);
+    shapes_draw_rect_outline(renderer, RendererRect{ 48, 0, 16, 16 }, thickness, red_color);
+    shapes_draw_circle(renderer, RendererPoint{ 16, 48 }, 10, green_color);
+    shapes_draw_circle_outline(renderer, RendererPoint{ 48, 48 }, 12, thickness, red_color);
+    shapes_draw_line(renderer, RendererPoint{ 5, 5 }, RendererPoint{ 5, 5 }, thickness, red_color);
+    shapes_draw_circle(renderer, RendererPoint{ 5, 5 }, 0, red_color);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+
+    test_check(run, captured && test_pixel_is(pixels.data(), 30, 4, red) &&
+                        test_pixel_is(pixels.data(), 30, 1, black) &&
+                        test_pixel_is(pixels.data(), 30, 7, black),
+               "a line covers its thickness and no more");
+    test_check(run, captured && test_pixel_is(pixels.data(), 8, 8, green) &&
+                        test_pixel_is(pixels.data(), 12, 3, black),
+               "a diagonal line runs corner to corner");
+    test_check(run, captured && test_pixel_is(pixels.data(), 48, 8, red) &&
+                        test_pixel_is(pixels.data(), 63, 8, red) &&
+                        test_pixel_is(pixels.data(), 56, 0, red) &&
+                        test_pixel_is(pixels.data(), 56, 15, red) &&
+                        test_pixel_is(pixels.data(), 56, 8, black),
+               "a rect outline draws the border and leaves the inside");
+    test_check(run, captured && test_pixel_is(pixels.data(), 16, 48, green) &&
+                        test_pixel_is(pixels.data(), 16, 40, green) &&
+                        test_pixel_is(pixels.data(), 4, 36, black),
+               "a filled circle covers its inside and not the corners");
+    test_check(run, captured && test_pixel_is(pixels.data(), 48, 37, red) &&
+                        test_pixel_is(pixels.data(), 48, 48, black) &&
+                        test_pixel_is(pixels.data(), 48, 32, black),
+               "a ring draws its band and leaves the middle and outside");
+    test_check(run, stats.draw_calls == 1, "shapes batch with each other");
 }

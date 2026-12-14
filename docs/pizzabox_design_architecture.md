@@ -53,6 +53,7 @@ GameState (contains all systems)
 - Quad batch renderer (position + UV + color + texture slot). Up to 8 textures per batch; untextured shapes use a 1x1 white texture.
 - Texture regions (`renderer_draw_texture_region`) for atlases and sprite sheets.
 - Custom pixel shaders from HLSL files in `resources/shaders/`; changing shader or shader parameters starts a new batch.
+- Shapes (`renderer/shapes.hpp`): lines, rect outlines, filled circles and rings, built on the renderer's public calls (so every backend gets them), for debug views and simple shapes.
 - Meshes (`renderer_draw_mesh`): vertices (position, 0-1 texture coordinates, color) and triangle indices, textured or not; for skeletal animation, squash and stretch, ropes, terrain. Each triangle goes through the quad batch, so meshes batch and order with everything else.
 - Shader textures (`renderer_set_shader_textures`): up to 4 extra textures a custom shader reads with `sample_shader_texture(index, uv)`: masks, palettes, noise, light maps (render targets work too). A change starts a new batch.
 - Shaders are compiled at build time only (`tools/compile_shaders.cpp`, run by `build.bat`): a shader error fails the build with its file and line. The engine's own shaders are built into the exe; game shaders are packed as `.cso` bytecode. The game never compiles HLSL and doesn't need `d3dcompiler_47.dll`. No shader hot reload.

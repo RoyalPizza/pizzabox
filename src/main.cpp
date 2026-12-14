@@ -4,6 +4,7 @@
 #include "platform/platform.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
+#include "renderer/shapes.hpp"
 #include "resources/resource_manager.hpp"
 #include "ui/font.hpp"
 
@@ -91,6 +92,11 @@ constexpr float DEMO_FLAG_WAVE_HEIGHT = 5.0f;
 constexpr float DEMO_FLAG_WAVE_SPEED = 4.0f;
 constexpr float DEMO_FLAG_WAVE_LENGTH = 7.0f;
 
+// F1 shows debug shapes: box outlines, a ring around the triangle, a line to the mouse.
+constexpr RendererColor DEBUG_SHAPE_COLOR = { 0.2f, 1.0f, 0.4f };
+constexpr float DEBUG_LINE_THICKNESS = 1.0f;
+constexpr float DEBUG_TRIANGLE_RADIUS = 110.0f;
+
 // A screen-space panel in the bottom-right corner whose lines scroll up through a scissor.
 constexpr RendererRect DEMO_PANEL_RECT = { 456.0f, 248.0f, 176.0f, 104.0f };
 constexpr RendererColor DEMO_PANEL_COLOR = { 0.1f, 0.12f, 0.16f, 0.9f };
@@ -109,6 +115,7 @@ constexpr const char* DEMO_PANEL_LINES[] = {
     "MULTIPLY SHADOWS",
     "ARROWS PAN, WHEEL ZOOMS",
     "V TOGGLES VSYNC",
+    "F1 SHOWS DEBUG SHAPES",
 };
 constexpr uint32_t DEMO_PANEL_LINE_COUNT = sizeof(DEMO_PANEL_LINES) / sizeof(DEMO_PANEL_LINES[0]);
 
@@ -212,7 +219,9 @@ static void demo_draw(RendererState* renderer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
                       const DemoMinimap& minimap,
+                      bool debug_shapes,
                       const DemoStats& stats);
+static void demo_draw_debug_shapes(RendererState* renderer, RendererPoint mouse_world);
 static void demo_draw_world(RendererState* renderer,
                             const Font& font,
                             const GameState& game,
@@ -311,6 +320,8 @@ int main()
     RendererCamera camera = { CAMERA_START.x, CAMERA_START.y, CAMERA_MIN_ZOOM };
     bool vsync = true;
     bool vsync_key_was_down = false;
+    bool debug_shapes = false;
+    bool debug_key_was_down = false;
 
     while (true)
     {
@@ -329,6 +340,13 @@ int main()
             log_info("Vsync %s", vsync ? "on" : "off");
         }
         vsync_key_was_down = vsync_key_down;
+
+        bool debug_key_down = platform_is_key_down(platform, PlatformKey::F1);
+        if (debug_key_down && !debug_key_was_down)
+        {
+            debug_shapes = !debug_shapes;
+        }
+        debug_key_was_down = debug_key_down;
 
         // A minimized window has nothing to draw: sleep until a message arrives.
         if (platform.width == 0 || platform.height == 0)
@@ -381,7 +399,7 @@ int main()
 
         float step_blend = step_accumulator / GAME_STEP_SECONDS;
         demo_draw(&renderer, font, game, step_blend, textures, shimmer, camera, mouse_world,
-                  minimap, stats);
+                  minimap, debug_shapes, stats);
 
         // The window stays hidden until the first frame is ready, so it never shows up blank.
         if (!window_shown)
@@ -558,6 +576,7 @@ static void demo_draw(RendererState* renderer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
                       const DemoMinimap& minimap,
+                      bool debug_shapes,
                       const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
@@ -575,6 +594,10 @@ static void demo_draw(RendererState* renderer,
 
     renderer_set_camera(renderer, camera);
     demo_draw_world(renderer, font, game, step_blend, textures, shimmer);
+    if (debug_shapes)
+    {
+        demo_draw_debug_shapes(renderer, mouse_world);
+    }
 
     float marker_half = MOUSE_MARKER_HALF;
     RendererRect marker = { mouse_world.x - marker_half,
@@ -818,4 +841,18 @@ static void demo_draw_flag(RendererState* renderer, RendererTextureHandle textur
 
     renderer_draw_mesh(renderer, texture, vertices, DEMO_FLAG_VERTICES, indices,
                        DEMO_FLAG_INDICES);
+}
+
+// Outlines the blocks, rings the triangle and joins its center to the mouse, in world pixels.
+static void demo_draw_debug_shapes(RendererState* renderer, RendererPoint mouse_world)
+{
+    for (const DemoTexture& block : DEMO_TEXTURES)
+    {
+        shapes_draw_rect_outline(renderer, block.rect, DEBUG_LINE_THICKNESS, DEBUG_SHAPE_COLOR);
+    }
+
+    shapes_draw_circle_outline(renderer, DEMO_TRIANGLE_CENTER, DEBUG_TRIANGLE_RADIUS,
+                               DEBUG_LINE_THICKNESS, DEBUG_SHAPE_COLOR);
+    shapes_draw_line(renderer, DEMO_TRIANGLE_CENTER, mouse_world, DEBUG_LINE_THICKNESS,
+                     DEBUG_SHAPE_COLOR);
 }
