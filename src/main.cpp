@@ -190,6 +190,7 @@ int main()
 
     while (true)
     {
+        renderer_wait_for_frame(&renderer);
         platform_poll_events(&platform);
         if (platform_should_quit(platform) || platform_is_key_down(platform, PlatformKey::ESCAPE))
         {

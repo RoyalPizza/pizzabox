@@ -285,13 +285,14 @@ static bool benchmark_run_case(PlatformState* platform,
 
     for (uint32_t frame = 0; measured_frames < MAX_MEASURED_FRAMES; ++frame)
     {
+        double frame_start = platform_get_seconds(*platform);
+
+        renderer_wait_for_frame(renderer);
         platform_poll_events(platform);
         if (platform_should_quit(*platform))
         {
             return false;
         }
-
-        double frame_start = platform_get_seconds(*platform);
 
         renderer_begin_frame(renderer, CLEAR_COLOR);
         benchmark_draw_scene(renderer, font, benchmark_case, textures, frame);

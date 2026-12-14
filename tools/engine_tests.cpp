@@ -57,6 +57,7 @@ int main()
         return 1;
     }
 
+    renderer_wait_for_frame(&renderer);
     test_texture_lifetime(&run, &renderer);
     test_font_measure(&run);
     test_arena(&run);

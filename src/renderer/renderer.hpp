@@ -83,6 +83,11 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height);
 // Turns waiting for the display's refresh on or off, from the next frame.
 void renderer_set_vsync(RendererState* renderer, bool vsync);
 
+// Blocks until the swap chain can take another frame. Call it at the top of the loop, before
+// reading input, so the input a frame uses is as fresh as possible. Returns at once if no frame
+// was presented since the last wait.
+void renderer_wait_for_frame(RendererState* renderer);
+
 // Starts a frame and clears the screen to clear_color.
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
 

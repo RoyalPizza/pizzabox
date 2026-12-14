@@ -39,7 +39,7 @@ constexpr uint32_t VERTEX_RING_QUADS = BATCH_MAX_QUADS * VERTEX_RING_BATCHES;
 constexpr UINT SWAP_CHAIN_BUFFER_COUNT = 2;
 
 // How many frames the CPU may get ahead of the screen. Each extra frame is a frame of input lag;
-// begin_frame waits until the swap chain is below this.
+// renderer_wait_for_frame waits until the swap chain is below this.
 constexpr UINT MAX_FRAME_LATENCY = 2;
 constexpr DWORD FRAME_WAIT_TIMEOUT_MILLISECONDS = 1000;
 constexpr DXGI_FORMAT BACK_BUFFER_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -159,6 +159,10 @@ struct Directx11State
     IDXGISwapChain2* swap_chain;
     UINT swap_chain_flags;
     HANDLE frame_latency_waitable;
+
+    // The waitable object is only signalled by presents, so waiting twice without a present in
+    // between (a minimized window skips frames) would block until the timeout.
+    bool presented_since_wait;
     ID3D11RenderTargetView* render_target;
     ID3D11VertexShader* vertex_shader;
     ID3D11PixelShader* pixel_shader;
@@ -256,6 +260,7 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     directx11->height = description.height;
     directx11->vsync = description.vsync;
     directx11->vertex_ring_quad_offset = VERTEX_RING_QUADS;
+    directx11->presented_since_wait = true;
 
     bool created = directx11_create_device(directx11) &&
                    directx11_create_swap_chain(directx11, (HWND)description.native_window) &&
@@ -336,6 +341,27 @@ void renderer_set_vsync(RendererState* renderer, bool vsync)
     directx11->vsync = vsync;
 }
 
+void renderer_wait_for_frame(RendererState* renderer)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (!directx11->presented_since_wait)
+    {
+        return;
+    }
+
+    directx11->presented_since_wait = false;
+
+    // Keeps Present from blocking later and input lag at MAX_FRAME_LATENCY frames.
+    DWORD wait = WaitForSingleObjectEx(directx11->frame_latency_waitable,
+                                       FRAME_WAIT_TIMEOUT_MILLISECONDS,
+                                       TRUE);
+    if (wait == WAIT_TIMEOUT)
+    {
+        log_warning("Waited over %lu ms for the swap chain", FRAME_WAIT_TIMEOUT_MILLISECONDS);
+    }
+}
+
 void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
@@ -345,16 +371,6 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
         clear_color.blue,
         clear_color.alpha,
     };
-
-    // Waiting here, before any work, keeps Present from blocking later and keeps input lag at
-    // MAX_FRAME_LATENCY frames.
-    DWORD wait = WaitForSingleObjectEx(directx11->frame_latency_waitable,
-                                       FRAME_WAIT_TIMEOUT_MILLISECONDS,
-                                       TRUE);
-    if (wait == WAIT_TIMEOUT)
-    {
-        log_warning("Waited over %lu ms for the swap chain", FRAME_WAIT_TIMEOUT_MILLISECONDS);
-    }
 
     directx11_read_gpu_timers(directx11);
 
@@ -594,6 +610,7 @@ void renderer_end_frame(RendererState* renderer)
     }
 
     HRESULT result = directx11->swap_chain->Present(sync_interval, flags);
+    directx11->presented_since_wait = true;
     directx11_check_result(directx11, result, "IDXGISwapChain::Present");
 }
 
