@@ -37,9 +37,13 @@ void game_begin_frame(GameState* game)
     arena_reset(&game->frame_arena);
 }
 
-void game_update(GameState* game)
+void game_update(GameState* game, float delta_seconds)
 {
-    game->elapsed_seconds += GAME_STEP_SECONDS;
+    game->elapsed_seconds += delta_seconds;
+}
+
+void game_fixed_update(GameState* game)
+{
     game->previous_triangle_angle_radians = game->triangle_angle_radians;
-    game->triangle_angle_radians += GAME_STEP_SECONDS;
+    game->triangle_angle_radians += GAME_FIXED_STEP_SECONDS;
 }

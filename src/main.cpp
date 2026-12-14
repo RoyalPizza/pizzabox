@@ -374,14 +374,16 @@ int main()
             delta_seconds = MAX_FRAME_SECONDS;
         }
 
-        // Game logic runs in fixed steps; drawing blends between the last two steps.
+        // Physics runs in fixed steps, then the rest of the game once per frame. Drawing blends
+        // between the last two physics steps.
         game_begin_frame(&game);
         step_accumulator += delta_seconds;
-        while (step_accumulator >= GAME_STEP_SECONDS)
+        while (step_accumulator >= GAME_FIXED_STEP_SECONDS)
         {
-            game_update(&game);
-            step_accumulator -= GAME_STEP_SECONDS;
+            game_fixed_update(&game);
+            step_accumulator -= GAME_FIXED_STEP_SECONDS;
         }
+        game_update(&game, delta_seconds);
 
         demo_update_audio(&audio, &demo_audio, delta_seconds);
         demo_update_stats(&stats, renderer, delta_seconds);
@@ -397,7 +399,7 @@ int main()
         RendererPoint mouse_world = camera_game_to_world(camera, game_width, game_height,
                                                          mouse_game);
 
-        float step_blend = step_accumulator / GAME_STEP_SECONDS;
+        float step_blend = step_accumulator / GAME_FIXED_STEP_SECONDS;
         demo_draw(&renderer, font, game, step_blend, textures, shimmer, camera, mouse_world,
                   minimap, debug_shapes, stats);
 

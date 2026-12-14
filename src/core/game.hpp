@@ -4,8 +4,8 @@
 
 #include <stdint.h>
 
-// Game logic advances in fixed steps of this length (60 per second), whatever the frame rate.
-constexpr float GAME_STEP_SECONDS = 1.0f / 60.0f;
+// Physics advances in fixed steps of this length (60 per second), whatever the frame rate.
+constexpr float GAME_FIXED_STEP_SECONDS = 1.0f / 60.0f;
 
 struct GameMemorySizes
 {
@@ -33,5 +33,11 @@ void game_shutdown(GameState* game);
 // Starts a frame: clears the frame arena.
 void game_begin_frame(GameState* game);
 
-// Advances the game by one fixed step of GAME_STEP_SECONDS.
-void game_update(GameState* game);
+// Runs once per frame, after the frame's fixed steps: most game code (input, movement, camera,
+// UI, animation). delta_seconds is the frame's length.
+void game_update(GameState* game, float delta_seconds);
+
+// Runs at a fixed 60 per second, in steps of GAME_FIXED_STEP_SECONDS: physics. A frame runs as
+// many steps as fit its time (none on fast frames, several on slow ones); drawing blends the last
+// two steps.
+void game_fixed_update(GameState* game);

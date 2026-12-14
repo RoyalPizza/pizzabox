@@ -1,4 +1,5 @@
 #include "core/file.hpp"
+#include "core/game.hpp"
 #include "core/log.hpp"
 #include "memory/arena.hpp"
 #include "platform/platform.hpp"
@@ -7,6 +8,7 @@
 #include "renderer/shapes.hpp"
 #include "ui/font.hpp"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -21,6 +23,12 @@ constexpr uint32_t MANY_TEXTURES = 1000;
 constexpr uint64_t TEST_ARENA_SIZE = 8192;
 constexpr uint64_t TEST_ALIGNMENT = 256;
 constexpr float FONT_SCALE = 2.0f;
+
+// The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
+constexpr uint64_t TEST_GAME_ARENA_SIZE = 4096;
+constexpr float TEST_FRAME_SECONDS = 1.0f / 120.0f;
+constexpr uint32_t TEST_FIXED_STEPS = 3;
+constexpr float TEST_FLOAT_TOLERANCE = 1e-6f;
 
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
@@ -152,6 +160,7 @@ static RendererTextureHandle test_create_texture(RendererState* renderer);
 static void test_texture_lifetime(TestRun* run, RendererState* renderer);
 static void test_font_measure(TestRun* run);
 static void test_arena(TestRun* run);
+static void test_game_updates(TestRun* run);
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path);
 static bool test_pixel_is(const uint8_t* pixels, int32_t x, int32_t y, TestColor color);
 static RendererRect test_square(int32_t column, int32_t row);
@@ -247,6 +256,7 @@ int main()
     test_gamma_correct(&run, &renderer, platform);
     test_font_measure(&run);
     test_arena(&run);
+    test_game_updates(&run);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -359,6 +369,47 @@ static void test_arena(TestRun* run)
 
 // Loads compiled shader bytecode from path and creates the shader. Returns handle 0 if the file
 // is missing or the renderer refuses it.
+// The per-frame update moves frame time only; the fixed update moves physics only, one whole
+// step at a time, and keeps the previous step for blending.
+static void test_game_updates(TestRun* run)
+{
+    GameMemorySizes sizes = {};
+    sizes.permanent_arena_size = TEST_GAME_ARENA_SIZE;
+    sizes.frame_arena_size = TEST_GAME_ARENA_SIZE;
+    sizes.level_arena_size = TEST_GAME_ARENA_SIZE;
+
+    GameState game = {};
+    if (!game_init(&game, sizes))
+    {
+        test_check(run, false, "the game can be created");
+        return;
+    }
+
+    game_update(&game, TEST_FRAME_SECONDS);
+    test_check(run, game.elapsed_seconds == TEST_FRAME_SECONDS,
+               "the per-frame update adds the frame's time");
+    test_check(run, game.triangle_angle_radians == 0.0f,
+               "the per-frame update leaves physics alone");
+
+    for (uint32_t step = 0; step < TEST_FIXED_STEPS; ++step)
+    {
+        game_fixed_update(&game);
+    }
+
+    float expected = (float)TEST_FIXED_STEPS * GAME_FIXED_STEP_SECONDS;
+    float previous = (float)(TEST_FIXED_STEPS - 1) * GAME_FIXED_STEP_SECONDS;
+    test_check(run, game.elapsed_seconds == TEST_FRAME_SECONDS,
+               "the fixed update leaves frame time alone");
+    float angle_error = fabsf(game.triangle_angle_radians - expected);
+    float previous_error = fabsf(game.previous_triangle_angle_radians - previous);
+    test_check(run, angle_error < TEST_FLOAT_TOLERANCE,
+               "each fixed update moves physics by one step");
+    test_check(run, previous_error < TEST_FLOAT_TOLERANCE,
+               "the fixed update keeps the previous step for blending");
+
+    game_shutdown(&game);
+}
+
 static RendererShaderHandle test_create_shader(RendererState* renderer, const char* path)
 {
     std::array<uint8_t, SHADER_FILE_MAX> bytecode = {};

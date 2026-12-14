@@ -138,10 +138,13 @@ Missing features:
 13. **Frame cap** when vsync is off or the window is in the background (now 100% CPU and GPU).
     Needs the high-resolution timer, since `Sleep` is 15 ms coarse.
 14. Lower: window icon, clipboard, files dropped on the window.
-15. **Two update loops, like Unity and Godot.** **Decided: two.** A per-frame update (most game
-    code: input, movement, camera, UI) and a fixed 60 Hz update for physics. Today the engine has
-    only the fixed `game_update`; per-frame code sits in `main.cpp`. Settles a doc disagreement:
-    the repo doc said the whole update is fixed, the Claude Doc only physics.
+15. **Two update loops, like Unity and Godot.** **Done.** `game_update(game, delta_seconds)` runs
+    once per frame (most game code: input, movement, camera, UI, animation);
+    `game_fixed_update(game)` runs at a fixed 60 Hz (physics), before the frame's update, as in
+    Unity and Godot. `GAME_STEP_SECONDS` is now `GAME_FIXED_STEP_SECONDS`. Animation time
+    (`elapsed_seconds`) now moves every frame instead of in 60 Hz steps. Settles a doc
+    disagreement: the repo doc said the whole update is fixed, the Claude Doc only physics.
+    Test: each update moves only its own state (158 checks).
 
 Speed: nothing needed. Polling is free and input is already read right after the frame wait.
 The only lever is the renderer's frame latency (1 instead of 2 cuts up to a frame of input lag);

@@ -36,7 +36,7 @@ GameState (contains all systems)
 ```
 
 - **Scene Stack**: Overworld, Battle, Menu, etc. with `Scene_Update` / `Scene_Draw`.
-- **Fixed Timestep**: 60 FPS update, variable render with interpolation.
+- **Two updates**: `game_update` once per frame for most game code, and `game_fixed_update` at a fixed 60 Hz for physics; drawing runs every frame and blends the last two physics steps.
 
 ## 3. Entry Points & Abstractions
 - **Entry Point**: `platform_win32.cpp` -> `WinMain()`
