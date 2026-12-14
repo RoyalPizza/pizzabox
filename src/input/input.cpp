@@ -119,6 +119,34 @@ static bool input_add_binding(InputState* input,
         return false;
     }
 
+    // A code past its list (bad data, a wrong cast) would read past the platform's arrays.
+    uint32_t code_count = 0;
+    switch (kind)
+    {
+        case InputBindingKind::KEY:
+            code_count = PLATFORM_KEY_COUNT;
+            break;
+
+        case InputBindingKind::MOUSE_BUTTON:
+            code_count = PLATFORM_MOUSE_BUTTON_COUNT;
+            break;
+
+        case InputBindingKind::GAMEPAD_BUTTON:
+            code_count = PLATFORM_GAMEPAD_BUTTON_COUNT;
+            break;
+
+        case InputBindingKind::GAMEPAD_AXIS:
+            code_count = PLATFORM_GAMEPAD_AXIS_COUNT;
+            break;
+    }
+
+    if (code >= code_count)
+    {
+        log_warning("Action %u can't be bound: %u is not a valid key, button or axis", action,
+                    code);
+        return false;
+    }
+
     if (input->binding_count >= INPUT_MAX_BINDINGS)
     {
         log_warning("Action %u can't be bound: all %u bindings are used", action,

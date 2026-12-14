@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 constexpr int WIN32_MAX_TITLE_LENGTH = 256;
 
@@ -56,6 +57,7 @@ constexpr uint32_t UTF8_MAX_BYTES = 4;
 constexpr uint32_t UTF8_CONTINUATION = 0x80;
 constexpr uint32_t UTF8_CONTINUATION_BITS = 6;
 constexpr uint32_t UTF8_CONTINUATION_MASK = 0x3f;
+constexpr uint8_t UTF8_CONTINUATION_TOP_BITS = 0xc0;
 constexpr uint32_t UTF8_TWO_BYTE_LEAD = 0xc0;
 constexpr uint32_t UTF8_THREE_BYTE_LEAD = 0xe0;
 constexpr uint32_t UTF8_FOUR_BYTE_LEAD = 0xf0;
@@ -144,6 +146,9 @@ static PlatformState* window_platform;
 // The first half of a surrogate pair, waiting for the second; 0 when none.
 static uint32_t pending_high_surrogate;
 
+// Set when this poll's text ran out of room; later characters of the same poll are dropped.
+static bool text_full;
+
 // The window's place and size in windowed mode, kept while it is fullscreen.
 static WINDOWPLACEMENT windowed_placement;
 
@@ -163,6 +168,8 @@ static void win32_add_text(WPARAM code_unit);
 static void win32_update_cursor_clip();
 static void win32_track_mouse(HWND hwnd);
 static void win32_cover_monitor(HWND window);
+static bool win32_convert_title(const char* title, wchar_t* wide_title);
+static void win32_fail_init(PlatformState* platform, HWND window);
 static uint32_t win32_encode_utf8(uint32_t character, char* bytes);
 static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
 static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
@@ -185,6 +192,7 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     }
 
     window_platform = platform;
+    platform->input = {};
     platform->instance_handle = GetModuleHandleW(nullptr);
     platform->quit_requested = false;
     platform->focused = false;
@@ -223,16 +231,16 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
 
     if (!RegisterClassExW(&window_class))
     {
-        log_error("RegisterClassExW failed");
+        log_error("RegisterClassExW failed (%lu)", GetLastError());
+        window_platform = nullptr;
         return false;
     }
 
     wchar_t title[WIN32_MAX_TITLE_LENGTH];
-    int converted = MultiByteToWideChar(CP_UTF8, 0, description.title, -1,
-                                        title, WIN32_MAX_TITLE_LENGTH);
-    if (converted == 0)
+    if (!win32_convert_title(description.title, title))
     {
         log_error("Window title could not be converted to UTF-16");
+        win32_fail_init(platform, nullptr);
         return false;
     }
 
@@ -251,7 +259,8 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
 
     if (!window)
     {
-        log_error("CreateWindowExW failed");
+        log_error("CreateWindowExW failed (%lu)", GetLastError());
+        win32_fail_init(platform, nullptr);
         return false;
     }
 
@@ -305,6 +314,7 @@ void platform_poll_events(PlatformState* platform)
     platform->input.mouse_wheel = 0.0f;
     platform->input.text[0] = 0;
     platform->input.text_length = 0;
+    text_full = false;
 
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
     {
@@ -346,6 +356,15 @@ void platform_set_text_input(PlatformState* platform, bool enabled)
 
 void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode)
 {
+    bool known = mode == PlatformWindowMode::WINDOWED ||
+                 mode == PlatformWindowMode::BORDERLESS_FULLSCREEN ||
+                 mode == PlatformWindowMode::EXCLUSIVE_FULLSCREEN;
+    if (!known)
+    {
+        log_error("platform_set_window_mode: %u is not a window mode", (uint32_t)mode);
+        return;
+    }
+
     if (mode == platform->window_mode)
     {
         return;
@@ -359,17 +378,24 @@ void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode)
     }
     platform->window_mode = mode;
 
-    // Changing the style must not show a window that is still hidden (before the first frame).
-    LONG_PTR visible = GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE;
+    // Changing the style must not show a hidden window (before the first frame) or un-minimize
+    // a minimized one.
+    LONG_PTR kept = GetWindowLongPtrW(window, GWL_STYLE) & (WS_VISIBLE | WS_MINIMIZE);
+    bool visible = (kept & WS_VISIBLE) != 0;
+    bool minimized = IsIconic(window) != FALSE;
     switch (mode)
     {
         case PlatformWindowMode::WINDOWED:
         {
-            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WIN32_WINDOW_STYLE | visible);
+            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WIN32_WINDOW_STYLE | kept);
             WINDOWPLACEMENT placement = windowed_placement;
             if (!visible)
             {
                 placement.showCmd = SW_HIDE;
+            }
+            else if (minimized)
+            {
+                placement.showCmd = SW_SHOWMINNOACTIVE;
             }
             else if (placement.showCmd != SW_SHOWMAXIMIZED)
             {
@@ -384,7 +410,7 @@ void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode)
 
         case PlatformWindowMode::BORDERLESS_FULLSCREEN:
         case PlatformWindowMode::EXCLUSIVE_FULLSCREEN:
-            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WS_POPUP | visible);
+            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WS_POPUP | kept);
             win32_cover_monitor(window);
             return;
     }
@@ -416,6 +442,18 @@ bool platform_set_window_size(PlatformState* platform, int32_t width, int32_t he
         return true;
     }
 
+    // A minimized window gets its restored size changed, and stays minimized.
+    if (IsIconic(window))
+    {
+        WINDOWPLACEMENT placement = {};
+        placement.length = sizeof(placement);
+        GetWindowPlacement(window, &placement);
+        placement.rcNormalPosition.right = placement.rcNormalPosition.left + size.cx;
+        placement.rcNormalPosition.bottom = placement.rcNormalPosition.top + size.cy;
+        placement.showCmd = SW_SHOWMINNOACTIVE;
+        return SetWindowPlacement(window, &placement) != FALSE;
+    }
+
     // A maximized window is restored first, or the new size would only apply after un-maximizing.
     if (IsZoomed(window))
     {
@@ -445,7 +483,7 @@ void platform_set_cursor_confined(PlatformState* platform, bool confined)
 
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key)
 {
-    return platform.input.key_down[(uint32_t)key];
+    return (uint32_t)key < PLATFORM_KEY_COUNT && platform.input.key_down[(uint32_t)key];
 }
 
 bool platform_get_key_name(PlatformKey key, char* name, uint32_t capacity)
@@ -456,6 +494,11 @@ bool platform_get_key_name(PlatformKey key, char* name, uint32_t capacity)
     }
 
     name[0] = 0;
+    if ((uint32_t)key >= PLATFORM_KEY_COUNT)
+    {
+        return false;
+    }
+
     uint32_t scan_code = WIN32_KEY_MAPPINGS[(uint32_t)key].scan_code;
     LPARAM lparam = (LPARAM)(scan_code & WIN32_SCAN_CODE_MASK) << WIN32_SCAN_CODE_SHIFT;
     if (scan_code & WIN32_EXTENDED)
@@ -490,7 +533,8 @@ bool platform_get_key_name(PlatformKey key, char* name, uint32_t capacity)
 
 bool platform_is_mouse_button_down(const PlatformState& platform, PlatformMouseButton button)
 {
-    return platform.input.mouse_button_down[(uint32_t)button];
+    return (uint32_t)button < PLATFORM_MOUSE_BUTTON_COUNT &&
+           platform.input.mouse_button_down[(uint32_t)button];
 }
 
 bool platform_is_focused(const PlatformState& platform)
@@ -844,14 +888,37 @@ static void win32_update_cursor_clip()
     cursor_clipped = true;
 }
 
-// Places the window over the whole monitor it is on.
+// Places the window over the whole monitor it is on. A minimized window sits far off screen, so
+// its monitor is the one its restored place is on, and it is placed there for when it comes back.
 static void win32_cover_monitor(HWND window)
 {
+    WINDOWPLACEMENT placement = {};
+    placement.length = sizeof(placement);
+    GetWindowPlacement(window, &placement);
+    bool minimized = IsIconic(window) != FALSE;
+    HMONITOR monitor_handle = minimized
+                                  ? MonitorFromRect(&placement.rcNormalPosition,
+                                                    MONITOR_DEFAULTTONEAREST)
+                                  : MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitor = {};
     monitor.cbSize = sizeof(monitor);
-    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+    if (!GetMonitorInfoW(monitor_handle, &monitor))
     {
         log_warning("The window's monitor could not be found; fullscreen may not cover it");
+        return;
+    }
+
+    if (minimized)
+    {
+        // Workspace coordinates leave out the taskbar; a fullscreen window covers it.
+        RECT area = monitor.rcMonitor;
+        OffsetRect(&area, monitor.rcMonitor.left - monitor.rcWork.left,
+                   monitor.rcMonitor.top - monitor.rcWork.top);
+        placement.rcNormalPosition = area;
+        placement.showCmd = SW_SHOWMINNOACTIVE;
+        SetWindowPlacement(window, &placement);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         return;
     }
 
@@ -919,11 +986,14 @@ static void win32_add_text(WPARAM code_unit)
         return;
     }
 
+    // Once a character doesn't fit, the rest of this poll's text is dropped too, so the text is
+    // cut cleanly instead of losing a character from the middle.
     PlatformInput* input = &window_platform->input;
     char bytes[UTF8_MAX_BYTES];
     uint32_t count = win32_encode_utf8(character, bytes);
-    if (input->text_length + count >= PLATFORM_TEXT_CAPACITY)
+    if (text_full || input->text_length + count >= PLATFORM_TEXT_CAPACITY)
     {
+        text_full = true;
         return;
     }
 
@@ -1033,4 +1103,58 @@ static bool win32_window_size_for_client(int32_t client_width, int32_t client_he
     window_size->cx = rect.right - rect.left;
     window_size->cy = rect.bottom - rect.top;
     return true;
+}
+
+// Converts the UTF-8 title to UTF-16, cut at a whole character if it is longer than the window
+// title buffer. A null title is empty; bytes that aren't UTF-8 show as replacement characters.
+// Returns false only if the conversion itself fails.
+static bool win32_convert_title(const char* title, wchar_t* wide_title)
+{
+    wide_title[0] = 0;
+    if (!title)
+    {
+        return true;
+    }
+
+    // Too long: cut to one byte under the buffer, moving back so a character isn't split (a
+    // continuation byte at the cut means the cut is inside a character). A UTF-8 byte never
+    // makes more than one UTF-16 unit, so the rest fits.
+    size_t length = strnlen(title, WIN32_MAX_TITLE_LENGTH);
+    if (length == WIN32_MAX_TITLE_LENGTH)
+    {
+        length = WIN32_MAX_TITLE_LENGTH - 1;
+        while (length > 0 &&
+               ((uint8_t)title[length] & UTF8_CONTINUATION_TOP_BITS) == UTF8_CONTINUATION)
+        {
+            length -= 1;
+        }
+    }
+
+    if (length == 0)
+    {
+        return true;
+    }
+
+    int converted = MultiByteToWideChar(CP_UTF8, 0, title, (int)length, wide_title,
+                                        WIN32_MAX_TITLE_LENGTH - 1);
+    if (converted == 0)
+    {
+        return false;
+    }
+
+    wide_title[converted] = 0;
+    return true;
+}
+
+// Undoes what platform_init did before it failed, so it can be called again.
+static void win32_fail_init(PlatformState* platform, HWND window)
+{
+    if (window)
+    {
+        DestroyWindow(window);
+    }
+
+    UnregisterClassW(WIN32_WINDOW_CLASS_NAME, (HINSTANCE)platform->instance_handle);
+    platform->window_handle = nullptr;
+    window_platform = nullptr;
 }

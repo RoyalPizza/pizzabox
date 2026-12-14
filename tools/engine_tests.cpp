@@ -93,6 +93,16 @@ constexpr int32_t TEST_REFUSED_WINDOW = 100000;
 constexpr uint32_t TEST_NOT_A_BLEND_MODE = 7;
 constexpr int32_t TEST_FIXED_GAME_WIDTH = 32;
 constexpr int32_t TEST_FIXED_GAME_HEIGHT = 24;
+
+// Platform misuse: values past every list, text filling the frame's buffer exactly, a window
+// changed while minimized, and platform_init with odd titles.
+constexpr uint32_t TEST_NOT_AN_ENUM = 500;
+constexpr uint32_t TEST_TEXT_FILLER_CHARACTERS = 126;
+constexpr wchar_t TEST_TWO_BYTE_CHARACTER = 0x00e9;
+constexpr wchar_t TEST_THREE_BYTE_CHARACTER = 0x20ac;
+constexpr uint32_t TEST_LONG_TITLE_REPEATS = 200;
+constexpr int32_t TEST_MAX_TITLE_UNITS = 255;
+constexpr wchar_t TEST_REPLACEMENT_CHARACTER = 0xfffd;
 constexpr float FONT_SCALE = 2.0f;
 
 // The game's two updates: a 120 fps frame (half a fixed step) and three fixed steps.
@@ -300,6 +310,9 @@ static void test_fuzz_parsers(TestRun* run, RendererState* renderer);
 static void test_renderer_misuse(TestRun* run, RendererState* renderer,
                                  const PlatformState& platform);
 static bool test_red_rect_shows(RendererState* renderer);
+static void test_platform_misuse(TestRun* run, PlatformState* platform);
+static void test_minimized_window(TestRun* run, PlatformState* platform);
+static void test_platform_init_titles(TestRun* run);
 static bool test_write_file(const char* path, const void* data, uint64_t size);
 static uint32_t test_pack_begin(uint8_t* pack, uint32_t entry_count);
 static uint32_t test_pack_add(uint8_t* pack, uint32_t size, ResourceType type, const char* path,
@@ -437,11 +450,14 @@ int main()
     test_cursor(&run, &platform);
     test_window_icon(&run, platform);
     test_window_modes(&run, &platform, &renderer);
+    test_minimized_window(&run, &platform);
+    test_platform_misuse(&run, &platform);
     test_gamepads(&run, &platform);
     test_actions(&run);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
+    test_platform_init_titles(&run);
 
     log_output("%u checks, %u failed", run.checks, run.failures);
     return run.failures == 0 ? 0 : 1;
@@ -1612,6 +1628,14 @@ static void test_gamepads(TestRun* run, PlatformState* platform)
                     platform_get_gamepad_axis(*platform, 0, PlatformGamepadAxis::LEFT_X) == 0.0f,
                "an unfocused window reads the gamepad as idle");
 
+    float infinity = INFINITY;
+    float nan = NAN;
+    rumble = {};
+    bool forever = platform_set_gamepad_rumble(platform, 0, nan, TEST_RUMBLE_HIGH, infinity);
+    test_check(run, forever && rumble.called && rumble.low == 0 &&
+                    rumble.high == TEST_RUMBLE_HIGH_RAW,
+               "an endless rumble and a NaN strength are clamped, not undefined");
+
     SDL_CloseJoystick(joystick);
     SDL_DetachVirtualJoystick(id);
     platform_poll_events(platform);
@@ -1722,6 +1746,141 @@ static bool SDLCALL test_virtual_rumble(void* userdata, Uint16 low, Uint16 high)
     rumble->low = low;
     rumble->high = high;
     return true;
+}
+
+// Values past every list are refused or read as nothing, never indexed; the frame's text buffer
+// fills up and then drops the rest of the frame's text instead of keeping later pieces.
+static void test_platform_misuse(TestRun* run, PlatformState* platform)
+{
+    log_info("The next errors and warnings are expected: the tests pass values that aren't valid");
+    test_check(run, !platform_is_key_down(*platform, (PlatformKey)TEST_NOT_AN_ENUM) &&
+                    !platform_is_mouse_button_down(*platform,
+                                                   (PlatformMouseButton)TEST_NOT_AN_ENUM) &&
+                    !platform_is_gamepad_button_down(*platform, 0,
+                                                     (PlatformGamepadButton)TEST_NOT_AN_ENUM) &&
+                    platform_get_gamepad_axis(*platform, 0,
+                                              (PlatformGamepadAxis)TEST_NOT_AN_ENUM) == 0.0f,
+               "keys, buttons and axes past their lists read as up and 0");
+    char name[PLATFORM_KEY_NAME_CAPACITY] = "x";
+    test_check(run, !platform_get_key_name((PlatformKey)TEST_NOT_AN_ENUM, name, sizeof(name)) &&
+                    name[0] == 0,
+               "a key past the list has no name");
+
+    InputState input = {};
+    test_check(run, !input_bind_key(&input, 0, (PlatformKey)TEST_NOT_AN_ENUM) &&
+                    !input_bind_mouse_button(&input, 0, (PlatformMouseButton)TEST_NOT_AN_ENUM) &&
+                    !input_bind_gamepad_button(&input, 0,
+                                               (PlatformGamepadButton)TEST_NOT_AN_ENUM) &&
+                    !input_bind_gamepad_axis(&input, 0, (PlatformGamepadAxis)TEST_NOT_AN_ENUM,
+                                             1.0f) &&
+                    input.binding_count == 0,
+               "an action can't be bound to a key, button or axis that isn't one");
+
+    PlatformWindowMode before = platform->window_mode;
+    platform_set_window_mode(platform, (PlatformWindowMode)TEST_NOT_AN_ENUM);
+    test_check(run, platform->window_mode == before, "a window mode that isn't one is refused");
+
+    HWND window = (HWND)platform->window_handle;
+    platform_set_text_input(platform, true);
+    for (uint32_t index = 0; index < TEST_TEXT_FILLER_CHARACTERS; ++index)
+    {
+        PostMessageW(window, WM_CHAR, TEST_TWO_BYTE_CHARACTER, 0);
+    }
+    PostMessageW(window, WM_CHAR, 'a', 0);
+    PostMessageW(window, WM_CHAR, TEST_THREE_BYTE_CHARACTER, 0);
+    PostMessageW(window, WM_CHAR, 'b', 0);
+    platform_poll_events(platform);
+    uint32_t filled = TEST_TEXT_FILLER_CHARACTERS * 2 + 1;
+    test_check(run, platform->input.text_length == filled &&
+                    platform->input.text[filled - 1] == 'a' && platform->input.text[filled] == 0,
+               "text that overflows the buffer is cut there, without later characters");
+    PostMessageW(window, WM_CHAR, 'c', 0);
+    platform_poll_events(platform);
+    test_check(run, platform->input.text_length == 1 && platform->input.text[0] == 'c',
+               "the next frame's text starts fresh");
+    platform_set_text_input(platform, false);
+}
+
+// While minimized, a new size or mode is kept for when the window comes back, and the window
+// stays minimized.
+static void test_minimized_window(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    test_check(run, IsIconic(window) != FALSE, "the test window can be minimized");
+
+    bool sized = platform_set_window_size(platform, TEST_WINDOWED_WIDTH, TEST_WINDOWED_HEIGHT);
+    test_check(run, sized && IsIconic(window), "sizing a minimized window keeps it minimized");
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    test_check(run, test_client_size_is(window, TEST_WINDOWED_WIDTH, TEST_WINDOWED_HEIGHT),
+               "the size set while minimized shows when it comes back");
+
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    platform_set_window_mode(platform, PlatformWindowMode::BORDERLESS_FULLSCREEN);
+    test_check(run, IsIconic(window) != FALSE, "going fullscreen while minimized stays minimized");
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    test_check(run, test_window_covers_monitor(window),
+               "it comes back covering its monitor");
+
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    test_check(run, IsIconic(window) != FALSE, "going windowed while minimized stays minimized");
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    test_check(run, test_client_size_is(window, TEST_WINDOWED_WIDTH, TEST_WINDOWED_HEIGHT) &&
+                    (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION,
+               "it comes back as the window it was");
+
+    ShowWindow(window, SW_HIDE);
+    platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
+}
+
+// After the main platform is shut down: a title longer than the window's buffer is cut at a whole
+// character, invalid UTF-8 fails init cleanly, and init works again after that failure.
+static void test_platform_init_titles(TestRun* run)
+{
+    char title[TEST_LONG_TITLE_REPEATS * 2 + 2] = {};
+    for (uint32_t index = 0; index < TEST_LONG_TITLE_REPEATS; ++index)
+    {
+        memcpy(title + index * 2, "\xc3\xa9", 2);
+    }
+    title[TEST_LONG_TITLE_REPEATS * 2] = 'x';
+
+    PlatformState platform = {};
+    PlatformDescription description = { title, WINDOW_SIZE, WINDOW_SIZE };
+    bool started = platform_init(&platform, description);
+    wchar_t shown[TEST_LONG_TITLE_REPEATS * 2] = {};
+    int length = started ? GetWindowTextW((HWND)platform.window_handle, shown,
+                                          TEST_LONG_TITLE_REPEATS * 2) : 0;
+    bool whole = length > 0 && length <= TEST_MAX_TITLE_UNITS;
+    for (int index = 0; index < length; ++index)
+    {
+        whole = whole && shown[index] == TEST_TWO_BYTE_CHARACTER;
+    }
+    test_check(run, started && whole, "a long title is cut at a whole character");
+    platform_shutdown(&platform);
+
+    description.title = "\xff\xfe";
+    started = platform_init(&platform, description);
+    length = started ? GetWindowTextW((HWND)platform.window_handle, shown, 4) : 0;
+    test_check(run, started && length > 0 && shown[0] == TEST_REPLACEMENT_CHARACTER,
+               "a title that isn't UTF-8 shows replacement characters instead of failing");
+    platform_shutdown(&platform);
+
+    // The window class already taken makes init fail; it must undo itself so a later init works.
+    WNDCLASSEXW taken = {};
+    taken.cbSize = sizeof(taken);
+    taken.lpfnWndProc = DefWindowProcW;
+    taken.hInstance = GetModuleHandleW(nullptr);
+    taken.lpszClassName = L"pizzabox_window_class";
+    RegisterClassExW(&taken);
+    log_info("The next error is expected: the test takes the platform's window class first");
+    test_check(run, !platform_init(&platform, description), "init fails when it can't register");
+    UnregisterClassW(L"pizzabox_window_class", taken.hInstance);
+
+    description.title = nullptr;
+    started = platform_init(&platform, description);
+    test_check(run, started, "init works again after a failed init, with no title");
+    platform_shutdown(&platform);
 }
 
 // Sends a key message as Windows would for that key.

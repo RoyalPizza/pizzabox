@@ -23,7 +23,8 @@ enum class PlatformKey
     // The extra key beside left Shift on European (ISO) keyboards.
     INTERNATIONAL_BACKSLASH,
     CAPS_LOCK, SCROLL_LOCK, NUM_LOCK,
-    // Windows only reports Print Screen being let go, never held: it never reads as down.
+    // Windows only reports Print Screen being let go, never held, and Pause pressed and let go
+    // at once: neither ever reads as down.
     PRINT_SCREEN,
     PAUSE, MENU,
     LEFT_SHIFT, RIGHT_SHIFT, LEFT_CONTROL, RIGHT_CONTROL, LEFT_ALT, RIGHT_ALT,
@@ -199,7 +200,8 @@ void platform_wait_for_events(PlatformState* platform);
 // Switches the window between windowed, borderless fullscreen and exclusive fullscreen. Going back
 // to windowed restores the window's last place and size. The new size arrives as a normal resize
 // (width and height). For EXCLUSIVE_FULLSCREEN, also call renderer_set_exclusive_fullscreen(true),
-// and (false) when leaving it.
+// and (false) when leaving it; call the renderer first. Works while minimized too (the change
+// shows when the window is restored). An unknown mode is refused.
 void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode);
 
 // Sets the windowed drawing area to width x height pixels (a settings menu). In a fullscreen mode

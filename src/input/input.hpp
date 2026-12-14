@@ -70,7 +70,8 @@ struct InputState
 
 // Bind action to a keyboard key, mouse button, gamepad button, or one direction of a gamepad
 // stick or trigger (direction 1 or -1). An action can have many bindings. Each returns false (and
-// logs) if action is INPUT_MAX_ACTIONS or more, or all INPUT_MAX_BINDINGS are used.
+// logs) if action is INPUT_MAX_ACTIONS or more, the key, button or axis isn't one, or all
+// INPUT_MAX_BINDINGS are used.
 bool input_bind_key(InputState* input, uint32_t action, PlatformKey key);
 bool input_bind_mouse_button(InputState* input, uint32_t action, PlatformMouseButton button);
 bool input_bind_gamepad_button(InputState* input, uint32_t action, PlatformGamepadButton button);

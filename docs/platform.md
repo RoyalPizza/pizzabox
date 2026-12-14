@@ -74,7 +74,7 @@ game_update(&game, delta);                              // everything else, once
 
 | Call | Does |
 | --- | --- |
-| `platform_init(platform, { title, width, height, window_mode })` | Creates the window **hidden**, sized so its drawing area is width x height pixels. |
+| `platform_init(platform, { title, width, height, window_mode })` | Creates the window **hidden**, sized so its drawing area is width x height pixels. A title over 255 UTF-16 units is cut at a whole character. |
 | `platform_show_window` | Shows it. Call after the first frame is drawn, so it never shows up blank. |
 | `platform_set_window_mode` | WINDOWED, BORDERLESS_FULLSCREEN or EXCLUSIVE_FULLSCREEN. |
 | `platform_set_window_size` | The windowed drawing area, e.g. from a settings menu. Kept for later while fullscreen. |
@@ -86,7 +86,8 @@ game_update(&game, delta);                              // everything else, once
 - **Window modes.** Borderless covers the window's monitor without borders and keeps running and
   visible when the player uses another window or monitor. Exclusive does the same, then the
   renderer takes the display: call `renderer_set_exclusive_fullscreen(renderer, true)` with it
-  (and false when leaving). The renderer enters it while the window is shown and in front, again
+  (and false when leaving), **before** `platform_set_window_mode`, so DXGI puts its saved window
+  back before the platform restores the windowed one. The renderer enters it while the window is shown and in front, again
   after alt-tab. Exclusive minimizes when focus is lost, and the game sleeps until it is
   restored. Going back to windowed restores the window's last place and size. Fullscreen windows
   cover their monitor again after a DPI or resolution change. The demo cycles modes with F11.
@@ -96,7 +97,10 @@ game_update(&game, delta);                              // everything else, once
   out 1274x703, and a 640x360 game dropped from 2x to 1x.
 - **Focus loss** lets go of every key and mouse button (their key-up never arrives), reads
   gamepads as idle, and keeps the mouse position. The game keeps running.
-- **Minimized**: size 0 x 0; the loop should sleep in `platform_wait_for_events`.
+- **Minimized**: size 0 x 0; the loop should sleep in `platform_wait_for_events`. A size or mode
+  set while minimized is kept, and shows when the window is restored.
+- **Bad values** (a key, button, axis or mode past its list, from bad data or a wrong cast) are
+  refused or read as nothing, never used as an index.
 - **Dragging or resizing the window stops the game loop** until the mouse is let go (measured:
   no frames during a 507 ms move). Audio keeps playing. The clamped delta stops a catch-up
   burst afterwards.
@@ -121,8 +125,8 @@ game_update(&game, delta);                              // everything else, once
 - Handled Windows quirks: Pause and Num Lock share a scan code; Windows sends fake Shift presses
   around numpad keys with Num Lock on (ignored); with both Shifts held only one key-up arrives;
   input made by programs may carry no scan code (looked up from the virtual key).
-- Known: Print Screen never reads as down (Windows only reports its release). AltGr on European
-  layouts also reads as left Ctrl.
+- Known: Print Screen and Pause never read as down (Windows reports Print Screen's release only,
+  and Pause pressed and let go at once). AltGr on European layouts also reads as left Ctrl.
 
 ## Mouse
 
@@ -152,7 +156,8 @@ platform_set_text_input(&platform, false);   // back to play
   text.
 - The input tool is **off** while text input is off, so it can't open over the game when a
   Japanese player presses keys during play.
-- Up to 255 bytes per frame; more is cut at a whole character.
+- Up to 255 bytes per frame. Once a character doesn't fit, the rest of that frame's text is
+  dropped, so the text is cut cleanly.
 - The built-in font can't draw lowercase or non-ASCII letters yet: text arrives correctly but
   can't all be shown (tasks file, item 16).
 

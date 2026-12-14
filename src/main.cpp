@@ -588,8 +588,10 @@ static void demo_next_window_mode(PlatformState* platform, RendererState* render
             break;
     }
 
-    platform_set_window_mode(platform, mode);
+    // The renderer first: leaving exclusive fullscreen must happen before the platform puts the
+    // window back, or DXGI restores its own saved window over it.
     renderer_set_exclusive_fullscreen(renderer, mode == PlatformWindowMode::EXCLUSIVE_FULLSCREEN);
+    platform_set_window_mode(platform, mode);
 }
 
 static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds)

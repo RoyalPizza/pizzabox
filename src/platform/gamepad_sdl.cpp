@@ -13,6 +13,9 @@ constexpr float GAMEPAD_AXIS_SCALE = 32767.0f;
 constexpr float GAMEPAD_RUMBLE_SCALE = 65535.0f;
 constexpr float MILLISECONDS_PER_SECOND = 1000.0f;
 
+// The longest rumble: a day, far past any use and well inside SDL's 32-bit milliseconds.
+constexpr float GAMEPAD_MAX_RUMBLE_SECONDS = 86400.0f;
+
 // SDL's button and axis for each PlatformGamepadButton and PlatformGamepadAxis, in their order.
 constexpr SDL_GamepadButton GAMEPAD_SDL_BUTTONS[] = {
     SDL_GAMEPAD_BUTTON_SOUTH,
@@ -59,6 +62,7 @@ static void gamepad_sdl_remove(SDL_JoystickID id);
 static void gamepad_sdl_read(SDL_Gamepad* gamepad, PlatformGamepad* state);
 static void gamepad_sdl_apply_deadzone(float* x, float* y);
 static PlatformGamepadType gamepad_sdl_type(SDL_Gamepad* gamepad);
+static float gamepad_sdl_unit(float value);
 
 bool gamepad_sdl_init()
 {
@@ -152,7 +156,7 @@ bool platform_is_gamepad_button_down(const PlatformState& platform,
                                      uint32_t index,
                                      PlatformGamepadButton button)
 {
-    if (index >= PLATFORM_GAMEPAD_COUNT)
+    if (index >= PLATFORM_GAMEPAD_COUNT || (uint32_t)button >= PLATFORM_GAMEPAD_BUTTON_COUNT)
     {
         return false;
     }
@@ -164,7 +168,7 @@ float platform_get_gamepad_axis(const PlatformState& platform,
                                 uint32_t index,
                                 PlatformGamepadAxis axis)
 {
-    if (index >= PLATFORM_GAMEPAD_COUNT)
+    if (index >= PLATFORM_GAMEPAD_COUNT || (uint32_t)axis >= PLATFORM_GAMEPAD_AXIS_COUNT)
     {
         return 0.0f;
     }
@@ -184,9 +188,12 @@ bool platform_set_gamepad_rumble(PlatformState* platform,
         return false;
     }
 
-    Uint16 low_strength = (Uint16)(fminf(fmaxf(low, 0.0f), 1.0f) * GAMEPAD_RUMBLE_SCALE);
-    Uint16 high_strength = (Uint16)(fminf(fmaxf(high, 0.0f), 1.0f) * GAMEPAD_RUMBLE_SCALE);
-    Uint32 milliseconds = (Uint32)(fmaxf(seconds, 0.0f) * MILLISECONDS_PER_SECOND);
+    Uint16 low_strength = (Uint16)(gamepad_sdl_unit(low) * GAMEPAD_RUMBLE_SCALE);
+    Uint16 high_strength = (Uint16)(gamepad_sdl_unit(high) * GAMEPAD_RUMBLE_SCALE);
+    // Clamped before converting: a float past the integer's range converts to anything. NaN
+    // fails seconds >= 0 and gives 0.
+    float clamped_seconds = seconds >= 0.0f ? fminf(seconds, GAMEPAD_MAX_RUMBLE_SECONDS) : 0.0f;
+    Uint32 milliseconds = (Uint32)(clamped_seconds * MILLISECONDS_PER_SECOND);
     return SDL_RumbleGamepad(gamepad_slots[index], low_strength, high_strength, milliseconds);
 }
 
@@ -291,4 +298,10 @@ static PlatformGamepadType gamepad_sdl_type(SDL_Gamepad* gamepad)
         default:
             return PlatformGamepadType::OTHER;
     }
+}
+
+// Clamps value to 0..1; NaN gives 0.
+static float gamepad_sdl_unit(float value)
+{
+    return value >= 0.0f ? fminf(value, 1.0f) : 0.0f;
 }
