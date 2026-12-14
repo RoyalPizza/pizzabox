@@ -143,6 +143,9 @@ static PlatformState* window_platform;
 // The first half of a surrogate pair, waiting for the second; 0 when none.
 static uint32_t pending_high_surrogate;
 
+// The window's place and size in windowed mode, kept while it is fullscreen.
+static WINDOWPLACEMENT windowed_placement;
+
 // Whether this module has the cursor clipped (ClipCursor is system-wide, so it is undone exactly).
 static bool cursor_clipped;
 
@@ -158,6 +161,7 @@ static bool win32_is_navigation_key(WPARAM virtual_key);
 static void win32_add_text(WPARAM code_unit);
 static void win32_update_cursor_clip();
 static void win32_track_mouse(HWND hwnd);
+static void win32_cover_monitor(HWND window);
 static uint32_t win32_encode_utf8(uint32_t character, char* bytes);
 static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
 static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
@@ -186,6 +190,7 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     platform->text_input = false;
     platform->cursor_hidden = false;
     platform->cursor_confined = false;
+    platform->window_mode = PlatformWindowMode::WINDOWED;
     pending_high_surrogate = 0;
     platform->width = description.width;
     platform->height = description.height;
@@ -265,12 +270,17 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     // Text input starts off, and with it the input tool for Japanese, Chinese and Korean.
     ImmAssociateContextEx(window, nullptr, 0);
 
+    platform->window_handle = window;
+    windowed_placement = {};
+    windowed_placement.length = sizeof(windowed_placement);
+    GetWindowPlacement(window, &windowed_placement);
+    platform_set_window_mode(platform, description.window_mode);
+
     LARGE_INTEGER frequency = {};
     LARGE_INTEGER counter = {};
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&counter);
 
-    platform->window_handle = window;
     platform->performance_frequency = frequency.QuadPart;
     platform->start_counter = counter.QuadPart;
     platform->last_counter = counter.QuadPart;
@@ -326,6 +336,88 @@ void platform_set_text_input(PlatformState* platform, bool enabled)
 
     platform->text_input = enabled;
     pending_high_surrogate = 0;
+}
+
+void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode)
+{
+    if (mode == platform->window_mode)
+    {
+        return;
+    }
+
+    HWND window = (HWND)platform->window_handle;
+    if (platform->window_mode == PlatformWindowMode::WINDOWED)
+    {
+        windowed_placement.length = sizeof(windowed_placement);
+        GetWindowPlacement(window, &windowed_placement);
+    }
+    platform->window_mode = mode;
+
+    // Changing the style must not show a window that is still hidden (before the first frame).
+    LONG_PTR visible = GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE;
+    switch (mode)
+    {
+        case PlatformWindowMode::WINDOWED:
+        {
+            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WIN32_WINDOW_STYLE | visible);
+            WINDOWPLACEMENT placement = windowed_placement;
+            if (!visible)
+            {
+                placement.showCmd = SW_HIDE;
+            }
+            else if (placement.showCmd != SW_SHOWMAXIMIZED)
+            {
+                placement.showCmd = SW_SHOWNORMAL;
+            }
+            SetWindowPlacement(window, &placement);
+            SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                             SWP_NOACTIVATE);
+            return;
+        }
+
+        case PlatformWindowMode::BORDERLESS_FULLSCREEN:
+        case PlatformWindowMode::EXCLUSIVE_FULLSCREEN:
+            SetWindowLongPtrW(window, GWL_STYLE, (LONG_PTR)WS_POPUP | visible);
+            win32_cover_monitor(window);
+            return;
+    }
+}
+
+bool platform_set_window_size(PlatformState* platform, int32_t width, int32_t height)
+{
+    if (width <= 0 || height <= 0)
+    {
+        return false;
+    }
+
+    HWND window = (HWND)platform->window_handle;
+    SIZE size = {};
+    if (!win32_window_size_for_client(width, height, GetDpiForWindow(window), &size))
+    {
+        return false;
+    }
+
+    if (platform->window_mode != PlatformWindowMode::WINDOWED)
+    {
+        RECT* normal = &windowed_placement.rcNormalPosition;
+        normal->right = normal->left + size.cx;
+        normal->bottom = normal->top + size.cy;
+        if (windowed_placement.showCmd == SW_SHOWMAXIMIZED)
+        {
+            windowed_placement.showCmd = SW_SHOWNORMAL;
+        }
+        return true;
+    }
+
+    // A maximized window is restored first, or the new size would only apply after un-maximizing.
+    if (IsZoomed(window))
+    {
+        ShowWindow(window, SW_RESTORE);
+    }
+
+    return SetWindowPos(window, nullptr, 0, 0, size.cx, size.cy,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
 }
 
 void platform_set_cursor_visible(PlatformState* platform, bool visible)
@@ -461,6 +553,12 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
         // window size first, then passes it back as the suggested rect.
         case WM_GETDPISCALEDSIZE:
         {
+            // Fullscreen windows are fitted to the monitor in WM_DPICHANGED instead.
+            if (window_platform && window_platform->window_mode != PlatformWindowMode::WINDOWED)
+            {
+                return FALSE;
+            }
+
             RECT client = {};
             GetClientRect(hwnd, &client);
             return win32_window_size_for_client(client.right, client.bottom, (UINT)wparam,
@@ -469,6 +567,12 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
 
         case WM_DPICHANGED:
         {
+            if (window_platform && window_platform->window_mode != PlatformWindowMode::WINDOWED)
+            {
+                win32_cover_monitor(hwnd);
+                return 0;
+            }
+
             const RECT* suggested = (const RECT*)lparam;
             if (!SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
                               suggested->right - suggested->left,
@@ -493,6 +597,23 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
         case WM_MOVE:
             win32_update_cursor_clip();
             return 0;
+
+        // The monitor's resolution changed: a fullscreen window covers it again.
+        case WM_DISPLAYCHANGE:
+            if (window_platform && window_platform->window_mode != PlatformWindowMode::WINDOWED)
+            {
+                win32_cover_monitor(hwnd);
+            }
+            break;
+
+        // Exclusive fullscreen gets out of the way when the player switches to another program.
+        case WM_ACTIVATEAPP:
+            if (window_platform && !wparam &&
+                window_platform->window_mode == PlatformWindowMode::EXCLUSIVE_FULLSCREEN)
+            {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            break;
 
         // Over the drawing area the cursor is the arrow or, if hidden, none; over the borders
         // Windows picks its resize arrows.
@@ -714,6 +835,25 @@ static void win32_update_cursor_clip()
         return;
     }
     cursor_clipped = true;
+}
+
+// Places the window over the whole monitor it is on.
+static void win32_cover_monitor(HWND window)
+{
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+    {
+        log_warning("The window's monitor could not be found; fullscreen may not cover it");
+        return;
+    }
+
+    RECT area = monitor.rcMonitor;
+    if (!SetWindowPos(window, HWND_TOP, area.left, area.top, area.right - area.left,
+                      area.bottom - area.top, SWP_FRAMECHANGED | SWP_NOACTIVATE))
+    {
+        log_warning("The window could not cover its monitor (%lu)", GetLastError());
+    }
 }
 
 // The first move over the window marks the mouse as inside and asks Windows for a WM_MOUSELEAVE.

@@ -116,6 +116,7 @@ constexpr const char* DEMO_PANEL_LINES[] = {
     "ARROWS PAN, WHEEL ZOOMS",
     "V TOGGLES VSYNC",
     "F1 SHOWS DEBUG SHAPES",
+    "F11 CYCLES FULLSCREEN",
 };
 constexpr uint32_t DEMO_PANEL_LINE_COUNT = sizeof(DEMO_PANEL_LINES) / sizeof(DEMO_PANEL_LINES[0]);
 
@@ -204,6 +205,7 @@ static void demo_load_textures(ResourceManager* resources, RendererTextureHandle
 static bool demo_load_sound(ResourceManager* resources, const char* path, AudioSound* sound);
 static bool demo_load_audio(ResourceManager* resources, DemoAudio* demo_audio);
 static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float delta_seconds);
+static void demo_next_window_mode(PlatformState* platform, RendererState* renderer);
 static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds);
 static void demo_update_camera(RendererCamera* camera,
                                const PlatformState& platform,
@@ -322,6 +324,7 @@ int main()
     bool vsync_key_was_down = false;
     bool debug_shapes = false;
     bool debug_key_was_down = false;
+    bool window_mode_key_was_down = false;
 
     while (true)
     {
@@ -347,6 +350,14 @@ int main()
             debug_shapes = !debug_shapes;
         }
         debug_key_was_down = debug_key_down;
+
+        // F11 cycles windowed, borderless fullscreen and exclusive fullscreen.
+        bool window_mode_key_down = platform_is_key_down(platform, PlatformKey::F11);
+        if (window_mode_key_down && !window_mode_key_was_down)
+        {
+            demo_next_window_mode(&platform, &renderer);
+        }
+        window_mode_key_was_down = window_mode_key_down;
 
         // A minimized window has nothing to draw: sleep until a message arrives.
         if (platform.width == 0 || platform.height == 0)
@@ -492,6 +503,28 @@ static void demo_update_audio(AudioManager* audio, DemoAudio* demo_audio, float 
         log_warning("Stopping demo sound effects after a playback failure");
         demo_audio->ready = false;
     }
+}
+
+static void demo_next_window_mode(PlatformState* platform, RendererState* renderer)
+{
+    PlatformWindowMode mode = PlatformWindowMode::WINDOWED;
+    switch (platform->window_mode)
+    {
+        case PlatformWindowMode::WINDOWED:
+            mode = PlatformWindowMode::BORDERLESS_FULLSCREEN;
+            break;
+
+        case PlatformWindowMode::BORDERLESS_FULLSCREEN:
+            mode = PlatformWindowMode::EXCLUSIVE_FULLSCREEN;
+            break;
+
+        case PlatformWindowMode::EXCLUSIVE_FULLSCREEN:
+            mode = PlatformWindowMode::WINDOWED;
+            break;
+    }
+
+    platform_set_window_mode(platform, mode);
+    renderer_set_exclusive_fullscreen(renderer, mode == PlatformWindowMode::EXCLUSIVE_FULLSCREEN);
 }
 
 static void demo_update_stats(DemoStats* stats, const RendererState& renderer, double seconds)

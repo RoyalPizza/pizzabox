@@ -142,10 +142,17 @@ Missing features:
    over the game. Tests send accents, an emoji, Chinese, a tab and a flood (189 checks). Text in
    the input tool's own box is not shown in the game while being composed; only finished text
    arrives.
-7. **Window modes.** **To build:** windowed, borderless fullscreen and exclusive fullscreen; the
-   game picks its starting mode (windowed if it doesn't) and can switch while running, and can
-   set the window size. The demo cycles them with F11. Exclusive fullscreen minimizes when focus
-   is lost (like a console pausing on its home menu); the other two keep running.
+7. **Window modes.** **Done:** `PlatformWindowMode` WINDOWED, BORDERLESS_FULLSCREEN,
+   EXCLUSIVE_FULLSCREEN; `PlatformDescription.window_mode` (windowed if not set),
+   `platform_set_window_mode`, `platform_set_window_size` (kept for later while fullscreen).
+   Fullscreen windows cover their monitor (again after a DPI or resolution change); windowed
+   comes back to its place and size. Exclusive: `renderer_set_exclusive_fullscreen` asks for it,
+   taken at `begin_frame` while the window is shown and in front, again after alt-tab; no tearing
+   flag while in it; left before the swap chain is released; the window minimizes when focus is
+   lost (like a console pausing on its home menu). The demo cycles the modes with F11. Tests: the
+   modes, borders, sizes, a hidden window not taking the display (211 checks). **Not verified:**
+   actually entering exclusive fullscreen; the screen was locked, so no window could come to the
+   front (borderless measured: 1920x1080, then back to 1280x720).
    **Reconsider later** which modes to offer and the default.
 8. **Gamepad** (4 pads, sticks with deadzone, triggers, hot-plug, rumble). Docs disagree: the
    Claude Doc is controller first with last-used device tracking and button glyphs; the repo doc

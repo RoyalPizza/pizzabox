@@ -81,11 +81,27 @@ struct PlatformInput
     uint32_t text_length;
 };
 
+enum class PlatformWindowMode
+{
+    // A normal window with borders, sized by the game (platform_set_window_size) or the player.
+    WINDOWED,
+    // A window without borders covering its monitor. Stays visible and running while the player
+    // uses another window or monitor, and alt-tab is instant.
+    BORDERLESS_FULLSCREEN,
+    // Covers the monitor like borderless, and the renderer takes the display for itself: also
+    // call renderer_set_exclusive_fullscreen. Minimizes when focus is lost, and the game sleeps
+    // until it is restored (like a console pausing on its home menu).
+    EXCLUSIVE_FULLSCREEN,
+};
+
 struct PlatformDescription
 {
     const char* title;
+    // The drawing area's size in windowed mode, in pixels.
     int32_t width;
     int32_t height;
+    // The mode the window starts in; WINDOWED if not set.
+    PlatformWindowMode window_mode;
 };
 
 struct PlatformState
@@ -97,6 +113,7 @@ struct PlatformState
     bool text_input;
     bool cursor_hidden;
     bool cursor_confined;
+    PlatformWindowMode window_mode;
     int32_t width;
     int32_t height;
     int64_t performance_frequency;
@@ -117,6 +134,17 @@ void platform_poll_events(PlatformState* platform);
 
 // Sleeps until the next window message arrives. Use while there is nothing to draw.
 void platform_wait_for_events(PlatformState* platform);
+
+// Switches the window between windowed, borderless fullscreen and exclusive fullscreen. Going back
+// to windowed restores the window's last place and size. The new size arrives as a normal resize
+// (width and height). For EXCLUSIVE_FULLSCREEN, also call renderer_set_exclusive_fullscreen(true),
+// and (false) when leaving it.
+void platform_set_window_mode(PlatformState* platform, PlatformWindowMode mode);
+
+// Sets the windowed drawing area to width x height pixels (a settings menu). In a fullscreen mode
+// it is kept for when the window goes back to windowed. Returns false for a size of 0 or less, or
+// if Windows refuses.
+bool platform_set_window_size(PlatformState* platform, int32_t width, int32_t height);
 
 // Turns text input on (a name field, a chat box) or off (play). Off by default. While off, no
 // text is collected and the system's input tool for Japanese, Chinese and Korean is switched

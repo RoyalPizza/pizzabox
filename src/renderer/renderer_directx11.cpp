@@ -262,6 +262,13 @@ struct Directx11State
     bool tearing_supported;
     bool device_lost;
 
+    // Exclusive fullscreen: asked for by the game, and whether the swap chain has it now. Windows
+    // takes it away on alt-tab; it is taken back while the window is in front.
+    HWND window;
+    bool exclusive_wanted;
+    bool exclusive_active;
+    bool warned_exclusive;
+
     // Set when mapping the vertex buffer fails; draws are dropped until the next frame instead
     // of retrying (and logging) once per quad.
     bool batch_map_failed;
@@ -327,6 +334,8 @@ static uint16_t quad_indices[BATCH_MAX_INDICES];
 static IDXGIAdapter1* directx11_find_fast_adapter();
 static bool directx11_create_device(Directx11State* directx11);
 static bool directx11_create_swap_chain(Directx11State* directx11, HWND window);
+static bool directx11_resize_swap_chain(Directx11State* directx11, int32_t width, int32_t height);
+static void directx11_update_fullscreen(Directx11State* directx11);
 static bool directx11_create_render_target(Directx11State* directx11);
 static bool directx11_create_shaders(Directx11State* directx11);
 static Directx11Shader* directx11_find_shader(Directx11State* directx11,
@@ -469,49 +478,26 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height)
         return true;
     }
 
-    // The swap chain can't resize while a view of its back buffer exists.
-    directx11->context->OMSetRenderTargets(0, nullptr, nullptr);
-    directx11_release((IUnknown**)&directx11->render_target);
-
-    HRESULT result = directx11->swap_chain->ResizeBuffers(0,
-                                                          (UINT)width,
-                                                          (UINT)height,
-                                                          DXGI_FORMAT_UNKNOWN,
-                                                          directx11->swap_chain_flags);
-    if (!directx11_check_result(directx11, result, "IDXGISwapChain::ResizeBuffers"))
-    {
-        return false;
-    }
-
-    if (!directx11_create_render_target(directx11))
-    {
-        return false;
-    }
-
-    directx11->width = width;
-    directx11->height = height;
-    if (directx11->fixed_game_size)
-    {
-        return true;
-    }
-
-    directx11->game_width = width;
-    directx11->game_height = height;
-
-    // An anti-aliased game image follows the window, so it is made again at the new size.
-    if (directx11->has_game_target)
-    {
-        directx11_release_game_image(directx11);
-        return directx11_create_game_image(directx11);
-    }
-
-    return true;
+    return directx11_resize_swap_chain(directx11, width, height);
 }
 
 void renderer_set_vsync(RendererState* renderer, bool vsync)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
     directx11->vsync = vsync;
+}
+
+void renderer_set_exclusive_fullscreen(RendererState* renderer, bool exclusive)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    directx11->exclusive_wanted = exclusive;
+    directx11->warned_exclusive = false;
+}
+
+bool renderer_is_exclusive_fullscreen(const RendererState& renderer)
+{
+    const Directx11State* directx11 = (const Directx11State*)renderer.backend;
+    return directx11->exclusive_active;
 }
 
 void renderer_wait_for_frame(RendererState* renderer)
@@ -549,6 +535,7 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
         clear_color.alpha,
     };
 
+    directx11_update_fullscreen(directx11);
     directx11_read_gpu_timers(directx11);
 
     Directx11GpuTimer* timer = &directx11->gpu_timers[directx11->gpu_timer_frame];
@@ -1430,7 +1417,8 @@ void renderer_end_frame(RendererState* renderer)
 
     UINT sync_interval = directx11->vsync ? 1 : 0;
     UINT flags = 0;
-    if (!directx11->vsync && directx11->tearing_supported)
+    // Tearing is for windows only; exclusive fullscreen tears with interval 0 anyway.
+    if (!directx11->vsync && directx11->tearing_supported && !directx11->exclusive_active)
     {
         flags = DXGI_PRESENT_ALLOW_TEARING;
     }
@@ -1568,6 +1556,7 @@ static bool directx11_create_device(Directx11State* directx11)
 
 static bool directx11_create_swap_chain(Directx11State* directx11, HWND window)
 {
+    directx11->window = window;
     IDXGIDevice* dxgi_device = nullptr;
     IDXGIAdapter* adapter = nullptr;
     IDXGIFactory2* factory = nullptr;
@@ -2882,9 +2871,104 @@ static void directx11_release_all(Directx11State* directx11)
         CloseHandle(directx11->frame_latency_waitable);
     }
 
+    // A swap chain must leave exclusive fullscreen before it is released.
+    if (directx11->swap_chain && directx11->exclusive_active)
+    {
+        directx11->swap_chain->SetFullscreenState(FALSE, nullptr);
+    }
     directx11_release((IUnknown**)&directx11->swap_chain);
     directx11_release((IUnknown**)&directx11->context);
     directx11_release((IUnknown**)&directx11->device);
 
     *directx11 = {};
+}
+
+// Resizes the back buffers (and a game image that follows the window) to width x height.
+static bool directx11_resize_swap_chain(Directx11State* directx11, int32_t width, int32_t height)
+{
+    // The swap chain can't resize while a view of its back buffer exists.
+    directx11->context->OMSetRenderTargets(0, nullptr, nullptr);
+    directx11_release((IUnknown**)&directx11->render_target);
+
+    HRESULT result = directx11->swap_chain->ResizeBuffers(0,
+                                                          (UINT)width,
+                                                          (UINT)height,
+                                                          DXGI_FORMAT_UNKNOWN,
+                                                          directx11->swap_chain_flags);
+    if (!directx11_check_result(directx11, result, "IDXGISwapChain::ResizeBuffers"))
+    {
+        return false;
+    }
+
+    if (!directx11_create_render_target(directx11))
+    {
+        return false;
+    }
+
+    directx11->width = width;
+    directx11->height = height;
+    if (directx11->fixed_game_size)
+    {
+        return true;
+    }
+
+    directx11->game_width = width;
+    directx11->game_height = height;
+
+    // An anti-aliased game image follows the window, so it is made again at the new size.
+    if (directx11->has_game_target)
+    {
+        directx11_release_game_image(directx11);
+        return directx11_create_game_image(directx11);
+    }
+
+    return true;
+}
+
+// Enters exclusive fullscreen when it is wanted and the window is shown and in front (at start,
+// and on return from alt-tab, when Windows has taken it away), and leaves it when it isn't
+// wanted. The back buffers are resized after each change, as DXGI requires.
+static void directx11_update_fullscreen(Directx11State* directx11)
+{
+    if (directx11->device_lost)
+    {
+        return;
+    }
+
+    BOOL fullscreen = FALSE;
+    if (FAILED(directx11->swap_chain->GetFullscreenState(&fullscreen, nullptr)))
+    {
+        fullscreen = FALSE;
+    }
+    directx11->exclusive_active = fullscreen != FALSE;
+
+    bool in_front = GetForegroundWindow() == directx11->window &&
+                    IsWindowVisible(directx11->window) && !IsIconic(directx11->window);
+    bool enter = directx11->exclusive_wanted && !directx11->exclusive_active && in_front;
+    bool leave = !directx11->exclusive_wanted && directx11->exclusive_active;
+    if (!enter && !leave)
+    {
+        return;
+    }
+
+    HRESULT result = directx11->swap_chain->SetFullscreenState(enter ? TRUE : FALSE, nullptr);
+    if (FAILED(result))
+    {
+        // Tried again every frame; logged once per request.
+        if (!directx11->warned_exclusive)
+        {
+            log_warning("Exclusive fullscreen could not be %s (0x%08lx); staying in a window",
+                        enter ? "entered" : "left", (unsigned long)result);
+            directx11->warned_exclusive = true;
+        }
+        return;
+    }
+
+    directx11->exclusive_active = enter;
+    RECT client = {};
+    GetClientRect(directx11->window, &client);
+    if (client.right > 0 && client.bottom > 0)
+    {
+        directx11_resize_swap_chain(directx11, client.right, client.bottom);
+    }
 }

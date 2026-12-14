@@ -59,6 +59,12 @@ constexpr wchar_t TEST_TYPED[] = { L'h', 0x00e9, L'\t', 0xd83d, 0xde00, 0x4e2d }
 constexpr const char* TEST_TYPED_UTF8 = "h\xc3\xa9\xf0\x9f\x98\x80\xe4\xb8\xad";
 constexpr uint32_t TEST_TYPED_FLOOD = 300;
 
+// Window sizes asked for in and out of fullscreen.
+constexpr int32_t TEST_WINDOWED_WIDTH = 300;
+constexpr int32_t TEST_WINDOWED_HEIGHT = 200;
+constexpr int32_t TEST_LATER_WIDTH = 320;
+constexpr int32_t TEST_LATER_HEIGHT = 240;
+
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
 constexpr uint32_t FRAME_BYTES = WINDOW_SIZE * WINDOW_SIZE * RGBA_BYTES_PER_PIXEL;
@@ -196,6 +202,9 @@ static void test_keys(TestRun* run, PlatformState* platform);
 static void test_text_input(TestRun* run, PlatformState* platform);
 static void test_cursor(TestRun* run, PlatformState* platform);
 static void test_window_icon(TestRun* run, const PlatformState& platform);
+static void test_window_modes(TestRun* run, PlatformState* platform, RendererState* renderer);
+static bool test_window_covers_monitor(HWND window);
+static bool test_client_size_is(HWND window, int32_t width, int32_t height);
 static bool test_cursor_clip_is_window(HWND window);
 static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
                           bool down);
@@ -303,6 +312,7 @@ int main()
     test_text_input(&run, &platform);
     test_cursor(&run, &platform);
     test_window_icon(&run, platform);
+    test_window_modes(&run, &platform, &renderer);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -698,6 +708,83 @@ static void test_window_icon(TestRun* run, const PlatformState& platform)
                "the window has the exe's icon");
     test_check(run, small_icon != nullptr && small_icon != big_icon,
                "the window has a small icon of its own size");
+}
+
+// Borderless and exclusive fullscreen cover the monitor without borders; windowed comes back
+// to its place and size; sizes asked for in fullscreen apply on return. Exclusive fullscreen is
+// only taken while the window is shown and in front, so the hidden test window stays out of it.
+static void test_window_modes(TestRun* run, PlatformState* platform, RendererState* renderer)
+{
+    HWND window = (HWND)platform->window_handle;
+    RECT windowed = {};
+    GetWindowRect(window, &windowed);
+    RECT client = {};
+    GetClientRect(window, &client);
+
+    platform_set_window_mode(platform, PlatformWindowMode::BORDERLESS_FULLSCREEN);
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    test_check(run, (style & WS_CAPTION) == 0 && (style & WS_THICKFRAME) == 0,
+               "borderless fullscreen has no borders");
+    test_check(run, test_window_covers_monitor(window),
+               "borderless fullscreen covers the monitor");
+    test_check(run, test_client_size_is(window, platform->width, platform->height),
+               "the platform's size follows fullscreen");
+    test_check(run, !IsWindowVisible(window), "changing the mode doesn't show a hidden window");
+
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    RECT back = {};
+    GetWindowRect(window, &back);
+    test_check(run, EqualRect(&back, &windowed) &&
+                    test_client_size_is(window, client.right, client.bottom),
+               "windowed comes back to its place and size");
+    test_check(run, (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION,
+               "windowed has its borders back");
+
+    bool sized = platform_set_window_size(platform, TEST_WINDOWED_WIDTH, TEST_WINDOWED_HEIGHT);
+    bool sized_right = test_client_size_is(window, TEST_WINDOWED_WIDTH, TEST_WINDOWED_HEIGHT);
+    test_check(run, sized && sized_right, "the windowed size can be set");
+    test_check(run, !platform_set_window_size(platform, 0, TEST_WINDOWED_HEIGHT),
+               "a size of 0 is refused");
+
+    platform_set_window_mode(platform, PlatformWindowMode::EXCLUSIVE_FULLSCREEN);
+    renderer_set_exclusive_fullscreen(renderer, true);
+    test_check(run, test_window_covers_monitor(window),
+               "exclusive fullscreen's window covers the monitor");
+    test_check(run, platform_set_window_size(platform, TEST_LATER_WIDTH, TEST_LATER_HEIGHT) &&
+                    test_window_covers_monitor(window),
+               "a size set in fullscreen doesn't change fullscreen");
+
+    renderer_begin_frame(renderer, RendererColor{ 0.0f, 0.0f, 0.0f, 1.0f });
+    renderer_end_frame(renderer);
+    test_check(run, !renderer_is_exclusive_fullscreen(*renderer),
+               "a hidden window doesn't take the display");
+
+    renderer_set_exclusive_fullscreen(renderer, false);
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    test_check(run, test_client_size_is(window, TEST_LATER_WIDTH, TEST_LATER_HEIGHT),
+               "back in a window, the size set in fullscreen applies");
+
+    platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
+    renderer_resize(renderer, WINDOW_SIZE, WINDOW_SIZE);
+}
+
+// Returns whether the window exactly covers its monitor.
+static bool test_window_covers_monitor(HWND window)
+{
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+    RECT area = {};
+    GetWindowRect(window, &area);
+    return EqualRect(&area, &monitor.rcMonitor) != FALSE;
+}
+
+// Returns whether the window's drawing area is width x height.
+static bool test_client_size_is(HWND window, int32_t width, int32_t height)
+{
+    RECT client = {};
+    GetClientRect(window, &client);
+    return client.right == width && client.bottom == height;
 }
 
 // Sends a key message as Windows would for that key.

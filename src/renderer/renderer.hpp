@@ -240,6 +240,15 @@ bool renderer_resize(RendererState* renderer, int32_t width, int32_t height);
 // Turns waiting for the display's refresh on or off, from the next frame.
 void renderer_set_vsync(RendererState* renderer, bool vsync);
 
+// Asks for exclusive fullscreen (the swap chain owns the display) or not. Pair it with the
+// platform's EXCLUSIVE_FULLSCREEN window mode, which makes the window cover the monitor first.
+// Taken at the next begin_frame while the window is shown and in front, and again after an
+// alt-tab (when Windows takes it away). If it fails, the game keeps running in its window.
+void renderer_set_exclusive_fullscreen(RendererState* renderer, bool exclusive);
+
+// Returns whether the swap chain is in exclusive fullscreen right now.
+bool renderer_is_exclusive_fullscreen(const RendererState& renderer);
+
 // Blocks until the swap chain can take another frame. Call it at the top of the loop, before
 // reading input, so the input a frame uses is as fresh as possible. Returns at once if no frame
 // was presented since the last wait.
