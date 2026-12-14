@@ -95,6 +95,10 @@ enum class RendererBlendMode
 
     // Multiplies what's behind by the color, scaled by alpha: shadows, tints, darkening.
     MULTIPLY,
+
+    // Like ALPHA for colors already multiplied by their alpha, which is what a render target
+    // holds after see-through things were drawn into it. Use it to draw such a render target.
+    PREMULTIPLIED_ALPHA,
 };
 
 // Part of a texture drawn into a rectangle, optionally flipped and rotated.
@@ -167,9 +171,27 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color);
 // Draws after this blend with mode. Every frame starts with ALPHA.
 void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode);
 
-// Draws after this only show inside rect, given in game pixels (screen space, whatever the
-// camera). Anything outside is cut off, even half a sprite. For scrolling lists and text boxes.
-// Every frame starts with no scissor.
+// Creates a texture the game can draw into (see renderer_set_render_target) and draw like any
+// other texture: minimaps, full-screen effects, lighting. It starts transparent and keeps what is
+// drawn into it until cleared. Where see-through things were drawn into it, its colors come out
+// premultiplied by alpha, so draw it with PREMULTIPLIED_ALPHA unless it is fully opaque. Destroy
+// it with renderer_destroy_texture. Returns handle 0 and logs on failure.
+RendererTextureHandle renderer_create_render_target(RendererState* renderer,
+                                                    int32_t width,
+                                                    int32_t height);
+
+// Draws after this go into target, in its pixels with (0, 0) at its top-left; handle 0 goes back
+// to the game image. Switching resets the camera and the scissor (they are in target pixels).
+// A target can't be drawn into itself; such draws are skipped. Every frame starts on the game
+// image.
+void renderer_set_render_target(RendererState* renderer, RendererTextureHandle target);
+
+// Fills the current target (the game image or a render target) with color, ignoring scissor.
+void renderer_clear(RendererState* renderer, RendererColor color);
+
+// Draws after this only show inside rect, in the current target's pixels (screen space,
+// whatever the camera). Anything outside is cut off, even half a sprite. For scrolling lists and
+// text boxes. Every frame starts with no scissor.
 void renderer_set_scissor(RendererState* renderer, RendererRect rect);
 
 // Draws after this show everywhere again.

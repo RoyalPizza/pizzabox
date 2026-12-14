@@ -70,6 +70,7 @@ constexpr float HALF = 0.5f;
 
 // The bars around a fixed game resolution that doesn't fill the window.
 constexpr float LETTERBOX_COLOR[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+constexpr float TRANSPARENT_COLOR[] = { 0.0f, 0.0f, 0.0f, 0.0f };
 constexpr int ADAPTER_NAME_LENGTH = 128;
 
 // GPU timestamps are read back a few frames later, so each frame in flight has its own queries.
@@ -216,6 +217,9 @@ struct Directx11Texture
 {
     ID3D11Texture2D* texture;
     ID3D11ShaderResourceView* view;
+
+    // Set for render targets, which can be drawn into.
+    ID3D11RenderTargetView* target_view;
     int32_t width;
     int32_t height;
     uint32_t generation;
@@ -229,7 +233,7 @@ struct Directx11BlendFactors
     D3D11_BLEND destination_alpha;
 };
 
-constexpr uint32_t BLEND_MODE_COUNT = (uint32_t)RendererBlendMode::MULTIPLY + 1;
+constexpr uint32_t BLEND_MODE_COUNT = (uint32_t)RendererBlendMode::PREMULTIPLIED_ALPHA + 1;
 
 // Indexed by RendererBlendMode. Color: result = source * source factor + behind * destination
 // factor. The alpha channel only matters for render targets that are drawn again later.
@@ -242,6 +246,8 @@ constexpr Directx11BlendFactors BLEND_FACTORS[BLEND_MODE_COUNT] = {
     // MULTIPLY: what's behind times color. The shader footer has already blended color toward
     // white by alpha, so see-through pixels change nothing.
     { D3D11_BLEND_ZERO, D3D11_BLEND_SRC_COLOR, D3D11_BLEND_ZERO, D3D11_BLEND_ONE },
+    // PREMULTIPLIED_ALPHA: color already carries its alpha, so it is added as it is.
+    { D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA },
 };
 
 struct Directx11GpuTimer
@@ -296,7 +302,12 @@ struct Directx11State
     int32_t game_height;
     bool has_game_target;
     RendererTextureHandle game_texture;
-    ID3D11RenderTargetView* game_target;
+
+    // Where draws go: a render target, or handle 0 for the game image; and its size.
+    RendererTextureHandle current_target;
+    int32_t target_width;
+    int32_t target_height;
+    bool warned_self_draw;
     bool tearing_supported;
     bool device_lost;
 
@@ -380,7 +391,11 @@ static Directx11Shader* directx11_find_shader(Directx11State* directx11,
                                               RendererShaderHandle shader);
 static bool directx11_create_states(Directx11State* directx11);
 static bool directx11_create_buffers(Directx11State* directx11);
-static bool directx11_create_game_target(Directx11State* directx11);
+static bool directx11_create_target_texture(Directx11State* directx11,
+                                           int32_t width,
+                                           int32_t height,
+                                           RendererTextureHandle* handle);
+static ID3D11RenderTargetView* directx11_current_target_view(Directx11State* directx11);
 static Directx11View directx11_screen_view(int32_t target_width, int32_t target_height);
 static void directx11_set_view(Directx11State* directx11, const Directx11View& view);
 static bool directx11_upload_constants(Directx11State* directx11,
@@ -457,7 +472,9 @@ bool renderer_init(RendererState* renderer, const RendererDescription& descripti
     white.rgba_pixels = &WHITE_PIXEL;
     directx11->white_texture = renderer_create_texture(renderer, white);
     if (directx11->white_texture.value == 0 ||
-        (directx11->has_game_target && !directx11_create_game_target(directx11)))
+        (directx11->has_game_target &&
+         !directx11_create_target_texture(directx11, directx11->game_width,
+                                          directx11->game_height, &directx11->game_texture)))
     {
         directx11_release_all(directx11);
         renderer->backend = nullptr;
@@ -571,9 +588,12 @@ void renderer_begin_frame(RendererState* renderer, RendererColor clear_color)
     directx11->batch_blend_mode = RendererBlendMode::ALPHA;
     directx11->batch_scissor_enabled = false;
     directx11->batch_map_failed = false;
+    directx11->current_target = {};
+    directx11->target_width = directx11->game_width;
+    directx11->target_height = directx11->game_height;
+    directx11->warned_self_draw = false;
 
-    ID3D11RenderTargetView* target = directx11->has_game_target ? directx11->game_target
-                                                                : directx11->render_target;
+    ID3D11RenderTargetView* target = directx11_current_target_view(directx11);
     directx11_bind_pipeline(directx11, target, directx11->game_width, directx11->game_height);
     directx11->context->ClearRenderTargetView(target, clear_rgba);
 }
@@ -592,6 +612,69 @@ void renderer_set_blend_mode(RendererState* renderer, RendererBlendMode mode)
     directx11->batch_view.multiply_blend = mode == RendererBlendMode::MULTIPLY ? 1.0f : 0.0f;
 }
 
+RendererTextureHandle renderer_create_render_target(RendererState* renderer,
+                                                    int32_t width,
+                                                    int32_t height)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    if (width <= 0 || height <= 0)
+    {
+        log_error("Render target size %dx%d is empty", width, height);
+        return {};
+    }
+
+    RendererTextureHandle handle = {};
+    if (!directx11_create_target_texture(directx11, width, height, &handle))
+    {
+        return {};
+    }
+
+    return handle;
+}
+
+void renderer_set_render_target(RendererState* renderer, RendererTextureHandle target)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+
+    int32_t width = directx11->game_width;
+    int32_t height = directx11->game_height;
+    if (target.value != 0)
+    {
+        const Directx11Texture* entry = directx11_find_texture(directx11, target);
+        if (!entry || !entry->target_view)
+        {
+            log_error("renderer_set_render_target: not a live render target");
+            return;
+        }
+
+        width = entry->width;
+        height = entry->height;
+    }
+
+    directx11_flush(directx11);
+    directx11->current_target = target;
+    directx11->target_width = width;
+    directx11->target_height = height;
+    directx11->batch_scissor_enabled = false;
+
+    // A fresh screen-space view for the new size; the blend flag belongs to the blend mode.
+    Directx11View view = directx11_screen_view(width, height);
+    view.multiply_blend = directx11->batch_view.multiply_blend;
+    directx11->batch_view = view;
+
+    directx11_bind_pipeline(directx11, directx11_current_target_view(directx11), width, height);
+}
+
+void renderer_clear(RendererState* renderer, RendererColor color)
+{
+    Directx11State* directx11 = (Directx11State*)renderer->backend;
+    float rgba[] = { color.red, color.green, color.blue, color.alpha };
+
+    directx11_flush(directx11);
+    directx11->context->ClearRenderTargetView(directx11_current_target_view(directx11), rgba);
+}
+
 void renderer_set_scissor(RendererState* renderer, RendererRect rect)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
@@ -600,10 +683,10 @@ void renderer_set_scissor(RendererState* renderer, RendererRect rect)
     float right = rect.x + rect.width;
     float bottom = rect.y + rect.height;
     D3D11_RECT scissor = {};
-    scissor.left = directx11_clamp_pixel(rect.x, directx11->game_width);
-    scissor.top = directx11_clamp_pixel(rect.y, directx11->game_height);
-    scissor.right = directx11_clamp_pixel(right, directx11->game_width);
-    scissor.bottom = directx11_clamp_pixel(bottom, directx11->game_height);
+    scissor.left = directx11_clamp_pixel(rect.x, directx11->target_width);
+    scissor.top = directx11_clamp_pixel(rect.y, directx11->target_height);
+    scissor.right = directx11_clamp_pixel(right, directx11->target_width);
+    scissor.bottom = directx11_clamp_pixel(bottom, directx11->target_height);
     if (scissor.right < scissor.left)
     {
         scissor.right = scissor.left;
@@ -644,12 +727,12 @@ void renderer_set_camera(RendererState* renderer, const RendererCamera& camera)
     Directx11State* directx11 = (Directx11State*)renderer->backend;
 
     // The camera is a scale and offset applied in the vertex shader.
-    RendererPoint origin = camera_world_to_game(camera, directx11->game_width,
-                                                directx11->game_height, RendererPoint{ 0, 0 });
-    RendererPoint one = camera_world_to_game(camera, directx11->game_width,
-                                             directx11->game_height, RendererPoint{ 1, 1 });
+    RendererPoint origin = camera_world_to_game(camera, directx11->target_width,
+                                                directx11->target_height, RendererPoint{ 0, 0 });
+    RendererPoint one = camera_world_to_game(camera, directx11->target_width,
+                                             directx11->target_height, RendererPoint{ 1, 1 });
 
-    Directx11View view = directx11_screen_view(directx11->game_width, directx11->game_height);
+    Directx11View view = directx11_screen_view(directx11->target_width, directx11->target_height);
     view.scale_x = one.x - origin.x;
     view.scale_y = one.y - origin.y;
     view.offset_x = origin.x;
@@ -661,7 +744,7 @@ void renderer_set_screen_space(RendererState* renderer)
 {
     Directx11State* directx11 = (Directx11State*)renderer->backend;
     directx11_set_view(directx11,
-                       directx11_screen_view(directx11->game_width, directx11->game_height));
+                       directx11_screen_view(directx11->target_width, directx11->target_height));
 }
 
 void renderer_get_game_size(const RendererState& renderer, int32_t* width, int32_t* height)
@@ -981,6 +1064,12 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
         return;
     }
 
+    // Drawing into it stops; later draws go to the game image.
+    if (texture.value == directx11->current_target.value)
+    {
+        renderer_set_render_target(renderer, RendererTextureHandle{});
+    }
+
     // The open batch may still draw with it.
     for (uint32_t slot = 0; slot < directx11->batch_texture_count; ++slot)
     {
@@ -991,6 +1080,7 @@ void renderer_destroy_texture(RendererState* renderer, RendererTextureHandle tex
         }
     }
 
+    directx11_release((IUnknown**)&entry->target_view);
     directx11_release((IUnknown**)&entry->view);
     directx11_release((IUnknown**)&entry->texture);
     entry->generation = (entry->generation + 1) & HANDLE_GENERATION_MASK;
@@ -1693,26 +1783,34 @@ static bool directx11_create_buffers(Directx11State* directx11)
     return directx11_check_result(directx11, result, "Creating the shader parameter buffer");
 }
 
-// Creates the fixed-resolution texture the game draws into. It is a normal texture in the table,
-// so the end-of-frame copy draws it like any sprite.
-static bool directx11_create_game_target(Directx11State* directx11)
+// Creates a texture that can be drawn into and drawn from, cleared to transparent, in a free
+// slot of the texture table. Used for render targets and the fixed-resolution game image.
+static bool directx11_create_target_texture(Directx11State* directx11,
+                                           int32_t width,
+                                           int32_t height,
+                                           RendererTextureHandle* handle)
 {
+    uint32_t slot = 0;
+    while (slot < directx11->texture_count && directx11->textures[slot].view)
+    {
+        slot += 1;
+    }
+
+    if (slot >= DIRECTX11_MAX_TEXTURES)
+    {
+        log_error("DirectX texture table is full (%u textures)", DIRECTX11_MAX_TEXTURES);
+        return false;
+    }
+
     D3D11_TEXTURE2D_DESC description = {};
-    description.Width = (UINT)directx11->game_width;
-    description.Height = (UINT)directx11->game_height;
+    description.Width = (UINT)width;
+    description.Height = (UINT)height;
     description.MipLevels = 1;
     description.ArraySize = 1;
     description.Format = BACK_BUFFER_FORMAT;
     description.SampleDesc.Count = 1;
     description.Usage = D3D11_USAGE_DEFAULT;
     description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-    uint32_t slot = directx11->texture_count;
-    if (slot >= DIRECTX11_MAX_TEXTURES)
-    {
-        log_error("No texture slot left for the game target");
-        return false;
-    }
 
     Directx11Texture* texture = directx11->textures + slot;
     HRESULT result = directx11->device->CreateTexture2D(&description, nullptr, &texture->texture);
@@ -1725,21 +1823,47 @@ static bool directx11_create_game_target(Directx11State* directx11)
     if (SUCCEEDED(result))
     {
         result = directx11->device->CreateRenderTargetView(texture->texture, nullptr,
-                                                           &directx11->game_target);
+                                                           &texture->target_view);
     }
 
-    if (!directx11_check_result(directx11, result, "Creating the game target"))
+    if (!directx11_check_result(directx11, result, "Creating a render target"))
     {
+        directx11_release((IUnknown**)&texture->target_view);
         directx11_release((IUnknown**)&texture->view);
         directx11_release((IUnknown**)&texture->texture);
         return false;
     }
 
-    texture->width = directx11->game_width;
-    texture->height = directx11->game_height;
-    directx11->texture_count += 1;
-    directx11->game_texture.value = (texture->generation << HANDLE_GENERATION_SHIFT) | (slot + 1);
+    directx11->context->ClearRenderTargetView(texture->target_view, TRANSPARENT_COLOR);
+
+    texture->width = width;
+    texture->height = height;
+    if (slot == directx11->texture_count)
+    {
+        directx11->texture_count += 1;
+    }
+
+    handle->value = (texture->generation << HANDLE_GENERATION_SHIFT) | (slot + 1);
     return true;
+}
+
+// The view draws go into: the current render target, else the game image (the game texture with
+// a fixed resolution, otherwise the back buffer).
+static ID3D11RenderTargetView* directx11_current_target_view(Directx11State* directx11)
+{
+    RendererTextureHandle target = directx11->current_target;
+    if (target.value == 0 && directx11->has_game_target)
+    {
+        target = directx11->game_texture;
+    }
+
+    const Directx11Texture* entry = directx11_find_texture(directx11, target);
+    if (entry && entry->target_view)
+    {
+        return entry->target_view;
+    }
+
+    return directx11->render_target;
 }
 
 // The view for drawing in target pixels with no camera.
@@ -2088,6 +2212,17 @@ static Directx11Vertex* directx11_reserve_quad(Directx11State* directx11,
                                                uint32_t texture_value,
                                                uint32_t* slot)
 {
+    // The GPU can't read a texture while drawing into it.
+    if (texture_value == directx11->current_target.value && texture_value != 0)
+    {
+        if (!directx11->warned_self_draw)
+        {
+            log_warning("Skipping draws of a render target into itself");
+            directx11->warned_self_draw = true;
+        }
+        return nullptr;
+    }
+
     if (directx11->batch_quad_count == BATCH_MAX_QUADS)
     {
         directx11_flush(directx11);
@@ -2261,6 +2396,7 @@ static void directx11_release_all(Directx11State* directx11)
 
     for (uint32_t index = directx11->texture_count; index > 0; --index)
     {
+        directx11_release((IUnknown**)&directx11->textures[index - 1].target_view);
         directx11_release((IUnknown**)&directx11->textures[index - 1].view);
         directx11_release((IUnknown**)&directx11->textures[index - 1].texture);
     }
@@ -2276,7 +2412,6 @@ static void directx11_release_all(Directx11State* directx11)
     }
 
     directx11_release((IUnknown**)&directx11->parameter_buffer);
-    directx11_release((IUnknown**)&directx11->game_target);
     directx11_release((IUnknown**)&directx11->view_buffer);
     directx11_release((IUnknown**)&directx11->index_buffer);
     directx11_release((IUnknown**)&directx11->vertex_buffer);

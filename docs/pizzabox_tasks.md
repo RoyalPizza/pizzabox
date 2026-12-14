@@ -93,6 +93,15 @@
 | sprites 100k | 87.2 ms | 0.94 ms |
 | text 20k chars | 198.8 ms | 0.33 ms |
 
+## Goal 12: Render Targets
+**Status:** Done.
+
+- `renderer_create_render_target(width, height)` returns a normal texture handle that can also be drawn into; destroyed with `renderer_destroy_texture`. `renderer_set_render_target(target)` (0 = the game image) resets camera and scissor to the target's pixels; `renderer_clear(color)` fills the current target. Targets keep their contents across frames. Drawing a target into itself is skipped with a warning.
+- New blend mode PREMULTIPLIED_ALPHA for drawing targets that hold see-through drawing.
+- The fixed-resolution game image now uses the same render target code.
+- Demo: a minimap of the whole world at quarter size with a box for the camera's view.
+- Tests: contents, persistence across frames, camera and scissor inside a target, self-draw, premultiplied colors, destroying the current target, refusing normal textures, per-frame reset, batching (98 checks).
+
 ## Goal 11: Scissor
 **Status:** Done.
 

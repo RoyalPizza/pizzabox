@@ -58,6 +58,9 @@ constexpr float CHANNEL_SCALE = 255.0f;
 constexpr float ROUND_UP = 0.5f;
 constexpr uint32_t RGB_CHANNELS = 3;
 
+// Render target tests use a target two squares wide and tall.
+constexpr int32_t TARGET_SIZE = 32;
+
 // Every shader the game ships must compile.
 constexpr const char* SHIPPED_SHADERS[] = {
     "resources/shaders/shimmer.hlsl",
@@ -124,6 +127,7 @@ static bool test_pixel_near(const uint8_t* pixels, int32_t x, int32_t y,
                             float red, float green, float blue);
 static void test_blend_modes(TestRun* run, RendererState* renderer);
 static void test_scissor(TestRun* run, RendererState* renderer);
+static void test_render_targets(TestRun* run, RendererState* renderer);
 static void test_camera_math(TestRun* run);
 static void test_fixed_game_resolution(TestRun* run,
                                        RendererState* renderer,
@@ -167,6 +171,7 @@ int main()
     test_sprites(&run, &renderer);
     test_blend_modes(&run, &renderer);
     test_scissor(&run, &renderer);
+    test_render_targets(&run, &renderer);
     test_camera_math(&run);
     test_fixed_game_resolution(&run, &renderer, platform);
     test_font_measure(&run);
@@ -954,4 +959,144 @@ static void test_scissor(TestRun* run, RendererState* renderer)
                "a frame starts with no scissor");
 
     renderer_destroy_texture(renderer, across);
+}
+
+static void test_render_targets(TestRun* run, RendererState* renderer)
+{
+    TestColor red = { CHANNEL_MAX, 0, 0 };
+    TestColor green = { 0, CHANNEL_MAX, 0 };
+    TestColor blue = { 0, 0, CHANNEL_MAX };
+    TestColor black = { 0, 0, 0 };
+    std::array<uint8_t, FRAME_BYTES> pixels = {};
+    RendererRect whole_target = { 0, 0, (float)TARGET_SIZE, (float)TARGET_SIZE };
+
+    RendererTextureHandle target = renderer_create_render_target(renderer, TARGET_SIZE,
+                                                                 TARGET_SIZE);
+    test_check(run, target.value != 0, "a render target can be created");
+
+    // Draw into the target (blue with a red top-left square), then draw the target on screen.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, target);
+    renderer_clear(renderer, RendererColor{ 0, 0, 1 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_draw_texture(renderer, target, whole_target);
+    bool captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red) &&
+                        test_square_is(pixels.data(), 1, 0, blue) &&
+                        test_square_is(pixels.data(), 1, 1, blue),
+               "what is drawn into a target shows when the target is drawn");
+    test_check(run, captured && test_square_is(pixels.data(), 2, 0, black) &&
+                        test_square_is(pixels.data(), 0, 2, black),
+               "drawing into a target doesn't touch the game image");
+
+    // The target keeps its contents into the next frame; scaled up, each target square covers
+    // two screen squares.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_texture(renderer, target, RendererRect{ 0, 0, 2 * (float)TARGET_SIZE,
+                                                          2 * (float)TARGET_SIZE });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 1, 1, red) &&
+                        test_square_is(pixels.data(), 2, 2, blue),
+               "a target keeps its contents across frames");
+
+    // Inside a target, the camera centers on the target's size and the scissor is in its pixels.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, target);
+    renderer_clear(renderer, RendererColor{ 0, 0, 0, 1 });
+    renderer_set_camera(renderer, RendererCamera{ CAMERA_SPOT, CAMERA_SPOT, 1.0f });
+    RendererRect spot = { CAMERA_SPOT, CAMERA_SPOT, SQUARE_SIZE, SQUARE_SIZE };
+    renderer_draw_rect(renderer, spot, RendererColor{ 1, 0, 0 });
+    renderer_set_screen_space(renderer);
+    renderer_set_scissor(renderer, test_square(1, 0));
+    renderer_draw_rect(renderer, whole_target, RendererColor{ 0, 1, 0 });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_draw_texture(renderer, target, whole_target);
+    renderer_draw_rect(renderer, test_square(3, 3), RendererColor{ 0, 0, 1 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    test_check(run, captured && test_square_is(pixels.data(), 1, 1, red),
+               "the camera in a target centers on the target");
+    test_check(run, captured && test_square_is(pixels.data(), 1, 0, green) &&
+                        test_square_is(pixels.data(), 0, 0, black),
+               "the scissor in a target is in the target's pixels");
+    test_check(run, captured && test_square_is(pixels.data(), 3, 3, blue),
+               "going back to the game image resets the scissor");
+
+    // A target can't be drawn into itself; the draw is skipped.
+    log_info("The next warning is expected: the test draws a render target into itself");
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, target);
+    renderer_draw_texture(renderer, target, whole_target);
+    renderer_end_frame(renderer);
+    RendererFrameStats stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 0, "drawing a target into itself is skipped");
+
+    // See-through drawing into a transparent target comes out premultiplied: PREMULTIPLIED_ALPHA
+    // shows it at its real strength, ALPHA would darken it to a quarter.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, target);
+    renderer_clear(renderer, RendererColor{ 0, 0, 0, 0 });
+    renderer_draw_rect(renderer, whole_target, RendererColor{ 1, 0, 0, 0.5f });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_set_blend_mode(renderer, RendererBlendMode::PREMULTIPLIED_ALPHA);
+    renderer_draw_texture(renderer, target, whole_target);
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
+    RendererRect beside = { (float)TARGET_SIZE, 0, (float)TARGET_SIZE, (float)TARGET_SIZE };
+    renderer_draw_texture(renderer, target, beside);
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+
+    int32_t c = SQUARE_CENTER;
+    test_check(run, captured && test_pixel_near(pixels.data(), c, c, 0.5f, 0.0f, 0.0f),
+               "PREMULTIPLIED_ALPHA draws a see-through target at its real strength");
+    test_check(run, captured && test_pixel_near(pixels.data(), TARGET_SIZE + c, c,
+                                                0.25f, 0.0f, 0.0f),
+               "ALPHA on a see-through target would darken it");
+
+    // Destroying the current target sends later draws back to the game image.
+    RendererTextureHandle doomed = renderer_create_render_target(renderer, TARGET_SIZE,
+                                                                 TARGET_SIZE);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, doomed);
+    renderer_destroy_texture(renderer, doomed);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 0, 1, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, green),
+               "destroying the current target goes back to the game image");
+
+    // A normal texture can't be a target, and a new frame starts on the game image.
+    log_info("The next error is expected: the test sets a normal texture as the target");
+    RendererTextureDescription plain_description = { 1, 1, &TEST_PIXEL };
+    RendererTextureHandle plain = renderer_create_texture(renderer, plain_description);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, plain);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 0, 0 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, red),
+               "a normal texture is refused as a target");
+    renderer_destroy_texture(renderer, plain);
+
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_set_render_target(renderer, target);
+    renderer_end_frame(renderer);
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 0, 0, 1 });
+    captured = test_capture(renderer, pixels.data(), pixels.size());
+    test_check(run, captured && test_square_is(pixels.data(), 0, 0, blue),
+               "a frame starts on the game image");
+
+    // Switching targets starts a new draw.
+    renderer_begin_frame(renderer, RendererColor{ 0, 0, 0 });
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
+    renderer_set_render_target(renderer, target);
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
+    renderer_set_render_target(renderer, RendererTextureHandle{});
+    renderer_draw_rect(renderer, test_square(0, 0), RendererColor{ 1, 1, 1 });
+    renderer_end_frame(renderer);
+    stats = renderer_get_frame_stats(*renderer);
+    test_check(run, stats.quads == 3 && stats.draw_calls == 3,
+               "switching targets starts a new draw");
+
+    renderer_destroy_texture(renderer, target);
 }

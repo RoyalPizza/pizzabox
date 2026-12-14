@@ -53,6 +53,16 @@ constexpr RendererColor DEMO_GLOW_COLOR = { 1.0f, 0.6f, 0.2f };
 constexpr float DEMO_GLOW_SPEED = 2.0f;
 constexpr float DEMO_GLOW_MAX_ALPHA = 0.35f;
 
+// A minimap in the top-right corner: the whole 640x360 world at a quarter size, drawn into a
+// render target each frame, with a box showing the main camera's view.
+constexpr RendererRect MINIMAP_RECT = { 474.0f, 6.0f, 160.0f, 90.0f };
+constexpr RendererCamera MINIMAP_CAMERA = { 320.0f, 180.0f, 0.25f };
+constexpr RendererColor MINIMAP_BACKGROUND = { 0.02f, 0.03f, 0.05f, 1.0f };
+constexpr float MINIMAP_BORDER = 2.0f;
+constexpr RendererColor MINIMAP_BORDER_COLOR = { 0.5f, 0.55f, 0.65f };
+constexpr float MINIMAP_VIEW_LINE = 1.0f;
+constexpr RendererColor MINIMAP_VIEW_COLOR = { 1.0f, 0.9f, 0.2f };
+
 // A screen-space panel in the bottom-right corner whose lines scroll up through a scissor.
 constexpr RendererRect DEMO_PANEL_RECT = { 456.0f, 248.0f, 176.0f, 104.0f };
 constexpr RendererColor DEMO_PANEL_COLOR = { 0.1f, 0.12f, 0.16f, 0.9f };
@@ -172,7 +182,17 @@ static void demo_draw(RendererState* renderer,
                       RendererShaderHandle shimmer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
+                      RendererTextureHandle minimap,
                       const DemoStats& stats);
+static void demo_draw_world(RendererState* renderer,
+                            const Font& font,
+                            const GameState& game,
+                            float step_blend,
+                            const RendererTextureHandle* textures,
+                            RendererShaderHandle shimmer);
+static void demo_draw_minimap(RendererState* renderer,
+                              RendererTextureHandle minimap,
+                              const RendererCamera& camera);
 
 int main()
 {
@@ -235,6 +255,11 @@ int main()
 
     // Without the shader the block is drawn plain.
     RendererShaderHandle shimmer = resource_manager_load_shader(&resources, DEMO_SHADER_PATH);
+
+    // Without the render target there is no minimap.
+    RendererTextureHandle minimap = renderer_create_render_target(&renderer,
+                                                                  (int32_t)MINIMAP_RECT.width,
+                                                                  (int32_t)MINIMAP_RECT.height);
 
     AudioManager audio = {};
     DemoAudio demo_audio = {};
@@ -325,7 +350,7 @@ int main()
 
         float step_blend = step_accumulator / GAME_STEP_SECONDS;
         demo_draw(&renderer, font, game, step_blend, textures, shimmer, camera, mouse_world,
-                  stats);
+                  minimap, stats);
 
         // The window stays hidden until the first frame is ready, so it never shows up blank.
         if (!window_shown)
@@ -501,11 +526,51 @@ static void demo_draw(RendererState* renderer,
                       RendererShaderHandle shimmer,
                       const RendererCamera& camera,
                       RendererPoint mouse_world,
+                      RendererTextureHandle minimap,
                       const DemoStats& stats)
 {
     renderer_begin_frame(renderer, CLEAR_COLOR);
-    renderer_set_camera(renderer, camera);
 
+    // The minimap: the whole world at a quarter size, drawn into its own texture first.
+    if (minimap.value != 0)
+    {
+        renderer_set_render_target(renderer, minimap);
+        renderer_clear(renderer, MINIMAP_BACKGROUND);
+        renderer_set_camera(renderer, MINIMAP_CAMERA);
+        demo_draw_world(renderer, font, game, step_blend, textures, shimmer);
+        renderer_set_render_target(renderer, RendererTextureHandle{});
+    }
+
+    renderer_set_camera(renderer, camera);
+    demo_draw_world(renderer, font, game, step_blend, textures, shimmer);
+
+    float marker_half = MOUSE_MARKER_HALF;
+    RendererRect marker = { mouse_world.x - marker_half,
+                            mouse_world.y - marker_half,
+                            MOUSE_MARKER_SIZE,
+                            MOUSE_MARKER_SIZE };
+    renderer_draw_rect(renderer, marker, MOUSE_MARKER_COLOR);
+
+    // The stats line, the panel and the minimap stay put while the camera moves.
+    renderer_set_screen_space(renderer);
+    demo_draw_panel(renderer, font, game.elapsed_seconds);
+    if (minimap.value != 0)
+    {
+        demo_draw_minimap(renderer, minimap, camera);
+    }
+    font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
+
+    renderer_end_frame(renderer);
+}
+
+// Draws the demo world: triangle, shadows, blocks, glow and text, in world pixels.
+static void demo_draw_world(RendererState* renderer,
+                            const Font& font,
+                            const GameState& game,
+                            float step_blend,
+                            const RendererTextureHandle* textures,
+                            RendererShaderHandle shimmer)
+{
     float previous = game.previous_triangle_angle_radians;
     float angle = previous + (game.triangle_angle_radians - previous) * step_blend;
     float cosine = cosf(angle);
@@ -570,20 +635,47 @@ static void demo_draw(RendererState* renderer,
     {
         font_draw_text(renderer, font, text.text, text.x, text.y, text.scale, text.color);
     }
+}
 
-    float marker_half = MOUSE_MARKER_HALF;
-    RendererRect marker = { mouse_world.x - marker_half,
-                            mouse_world.y - marker_half,
-                            MOUSE_MARKER_SIZE,
-                            MOUSE_MARKER_SIZE };
-    renderer_draw_rect(renderer, marker, MOUSE_MARKER_COLOR);
+// Draws the minimap in its frame, with a box where the main camera is looking.
+static void demo_draw_minimap(RendererState* renderer,
+                              RendererTextureHandle minimap,
+                              const RendererCamera& camera)
+{
+    RendererRect frame = MINIMAP_RECT;
+    frame.x -= MINIMAP_BORDER;
+    frame.y -= MINIMAP_BORDER;
+    frame.width += 2.0f * MINIMAP_BORDER;
+    frame.height += 2.0f * MINIMAP_BORDER;
+    renderer_draw_rect(renderer, frame, MINIMAP_BORDER_COLOR);
 
-    // The stats line and the panel stay put while the camera moves.
-    renderer_set_screen_space(renderer);
-    demo_draw_panel(renderer, font, game.elapsed_seconds);
-    font_draw_text(renderer, font, stats.text, STATS_X, STATS_Y, STATS_SCALE, STATS_COLOR);
+    // The target was cleared opaque, but PREMULTIPLIED_ALPHA is right for any render target.
+    renderer_set_blend_mode(renderer, RendererBlendMode::PREMULTIPLIED_ALPHA);
+    renderer_draw_texture(renderer, minimap, MINIMAP_RECT);
+    renderer_set_blend_mode(renderer, RendererBlendMode::ALPHA);
 
-    renderer_end_frame(renderer);
+    // The main view, mapped from world pixels into the minimap, cut to the minimap's edges.
+    int32_t game_width = 0;
+    int32_t game_height = 0;
+    renderer_get_game_size(*renderer, &game_width, &game_height);
+    RendererRect view = camera_get_view(camera, game_width, game_height);
+    RendererPoint corner = camera_world_to_game(MINIMAP_CAMERA, (int32_t)MINIMAP_RECT.width,
+                                                (int32_t)MINIMAP_RECT.height,
+                                                RendererPoint{ view.x, view.y });
+    float left = MINIMAP_RECT.x + corner.x;
+    float top = MINIMAP_RECT.y + corner.y;
+    float width = view.width * MINIMAP_CAMERA.zoom;
+    float height = view.height * MINIMAP_CAMERA.zoom;
+    float line = MINIMAP_VIEW_LINE;
+
+    renderer_set_scissor(renderer, MINIMAP_RECT);
+    renderer_draw_rect(renderer, RendererRect{ left, top, width, line }, MINIMAP_VIEW_COLOR);
+    renderer_draw_rect(renderer, RendererRect{ left, top + height - line, width, line },
+                       MINIMAP_VIEW_COLOR);
+    renderer_draw_rect(renderer, RendererRect{ left, top, line, height }, MINIMAP_VIEW_COLOR);
+    renderer_draw_rect(renderer, RendererRect{ left + width - line, top, line, height },
+                       MINIMAP_VIEW_COLOR);
+    renderer_clear_scissor(renderer);
 }
 
 // The list is drawn twice, one copy below the other, so it scrolls without a gap; the scissor
