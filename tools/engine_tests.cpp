@@ -9,10 +9,12 @@
 #include "ui/font.hpp"
 
 #include <windows.h>
+#include <imm.h>
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <array>
 
@@ -50,6 +52,12 @@ constexpr uint32_t TEST_SCAN_NUMPAD_8 = 0x48;
 constexpr uint32_t TEST_SCAN_CONTROL = 0x1d;
 constexpr uint32_t TEST_SCAN_LEFT_SHIFT = 0x2a;
 constexpr uint32_t TEST_SCAN_PAUSE = 0x45;
+
+// Typed text, as the UTF-16 code units Windows sends: h, e acute, a tab (not text), an emoji
+// (a surrogate pair) and a Chinese character; and the same as UTF-8.
+constexpr wchar_t TEST_TYPED[] = { L'h', 0x00e9, L'\t', 0xd83d, 0xde00, 0x4e2d };
+constexpr const char* TEST_TYPED_UTF8 = "h\xc3\xa9\xf0\x9f\x98\x80\xe4\xb8\xad";
+constexpr uint32_t TEST_TYPED_FLOOD = 300;
 
 constexpr uint32_t MANY_SHADERS = 200;
 constexpr uint32_t RGBA_BYTES_PER_PIXEL = 4;
@@ -185,6 +193,7 @@ static void test_game_updates(TestRun* run);
 static void test_window_dpi(TestRun* run, const PlatformState& platform);
 static void test_window_focus(TestRun* run, PlatformState* platform);
 static void test_keys(TestRun* run, PlatformState* platform);
+static void test_text_input(TestRun* run, PlatformState* platform);
 static void test_send_key(HWND window, WPARAM virtual_key, uint32_t scan_code, bool extended,
                           bool down);
 static bool test_only_key_down(const PlatformState& platform, PlatformKey key);
@@ -288,6 +297,7 @@ int main()
     test_window_dpi(&run, platform);
     test_window_focus(&run, &platform);
     test_keys(&run, &platform);
+    test_text_input(&run, &platform);
 
     renderer_shutdown(&renderer);
     platform_shutdown(&platform);
@@ -574,6 +584,48 @@ static void test_keys(TestRun* run, PlatformState* platform)
         }
     }
     test_check(run, unnamed == 0, "every key has a name");
+}
+
+// Typed text arrives as UTF-8 only while text input is on, lasts one poll, and the system's input
+// tool is on only with it.
+static void test_text_input(TestRun* run, PlatformState* platform)
+{
+    HWND window = (HWND)platform->window_handle;
+    test_check(run, ImmGetContext(window) == nullptr, "the input tool is off while playing");
+
+    PostMessageW(window, WM_CHAR, 'x', 0);
+    platform_poll_events(platform);
+    test_check(run, platform->input.text_length == 0, "no text is collected while playing");
+
+    platform_set_text_input(platform, true);
+    HIMC context = ImmGetContext(window);
+    test_check(run, context != nullptr, "the input tool is on with text input");
+    ImmReleaseContext(window, context);
+
+    for (wchar_t unit : TEST_TYPED)
+    {
+        PostMessageW(window, WM_CHAR, unit, 0);
+    }
+    platform_poll_events(platform);
+    test_check(run, strcmp(platform->input.text, TEST_TYPED_UTF8) == 0 &&
+                    platform->input.text_length == strlen(TEST_TYPED_UTF8),
+               "typed text arrives as UTF-8, with accents, emoji and Chinese, without the tab");
+
+    platform_poll_events(platform);
+    test_check(run, platform->input.text_length == 0 && platform->input.text[0] == 0,
+               "typed text lasts one poll");
+
+    for (uint32_t index = 0; index < TEST_TYPED_FLOOD; ++index)
+    {
+        PostMessageW(window, WM_CHAR, 0x00e9, 0);
+    }
+    platform_poll_events(platform);
+    uint32_t length = platform->input.text_length;
+    test_check(run, length == PLATFORM_TEXT_CAPACITY - 2 && platform->input.text[length] == 0,
+               "too much text in one poll is cut at a whole character");
+
+    platform_set_text_input(platform, false);
+    test_check(run, ImmGetContext(window) == nullptr, "the input tool is off again");
 }
 
 // Sends a key message as Windows would for that key.

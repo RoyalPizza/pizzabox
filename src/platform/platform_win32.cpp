@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 
 #include <windows.h>
+#include <imm.h>
 #include <windowsx.h>
 
 #include <stdint.h>
@@ -28,6 +29,31 @@ constexpr uint32_t WIN32_EXTENDED = 0xe000;
 constexpr uint32_t WIN32_SCAN_CODE_COUNT = 256;
 constexpr uint32_t WIN32_KEY_NAME_LENGTH = 64;
 constexpr uint32_t WIN32_FIRST_HIGH_FUNCTION_KEY = 13;
+
+// Typed text arrives as UTF-16 code units; characters past U+FFFF come as two (a surrogate pair).
+constexpr uint32_t WIN32_HIGH_SURROGATE_FIRST = 0xd800;
+constexpr uint32_t WIN32_HIGH_SURROGATE_LAST = 0xdbff;
+constexpr uint32_t WIN32_LOW_SURROGATE_FIRST = 0xdc00;
+constexpr uint32_t WIN32_LOW_SURROGATE_LAST = 0xdfff;
+constexpr uint32_t WIN32_SURROGATE_BITS = 10;
+constexpr uint32_t WIN32_SUPPLEMENTARY_FIRST = 0x10000;
+
+// Control characters (Backspace, Enter, Tab, Escape, Ctrl+letter) are keys, not text.
+constexpr uint32_t WIN32_FIRST_PRINTABLE = 0x20;
+constexpr uint32_t WIN32_DELETE_CHARACTER = 0x7f;
+constexpr uint32_t WIN32_LAST_CONTROL = 0x9f;
+
+// UTF-8 encoding.
+constexpr uint32_t UTF8_ONE_BYTE_LAST = 0x7f;
+constexpr uint32_t UTF8_TWO_BYTES_LAST = 0x7ff;
+constexpr uint32_t UTF8_THREE_BYTES_LAST = 0xffff;
+constexpr uint32_t UTF8_MAX_BYTES = 4;
+constexpr uint32_t UTF8_CONTINUATION = 0x80;
+constexpr uint32_t UTF8_CONTINUATION_BITS = 6;
+constexpr uint32_t UTF8_CONTINUATION_MASK = 0x3f;
+constexpr uint32_t UTF8_TWO_BYTE_LEAD = 0xc0;
+constexpr uint32_t UTF8_THREE_BYTE_LEAD = 0xe0;
+constexpr uint32_t UTF8_FOUR_BYTE_LEAD = 0xf0;
 
 struct Win32KeyMapping
 {
@@ -110,6 +136,9 @@ static_assert(win32_key_mappings_in_order(), "WIN32_KEY_MAPPINGS must follow Pla
 // The window procedure has no user pointer, so it reaches the one window's state here.
 static PlatformState* window_platform;
 
+// The first half of a surrogate pair, waiting for the second; 0 when none.
+static uint32_t pending_high_surrogate;
+
 // Scan code -> PlatformKey index + 1, for plain and extended codes; 0 means no key (e.g. the fake
 // Shift presses Windows sends around numpad keys with Num Lock on). Built at init.
 static uint8_t scan_code_to_platform_key[WIN32_SCAN_CODE_COUNT];
@@ -119,6 +148,8 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
 static void win32_set_key(WPARAM virtual_key, LPARAM lparam, bool down);
 static uint8_t win32_find_key(WPARAM virtual_key, LPARAM lparam);
 static bool win32_is_navigation_key(WPARAM virtual_key);
+static void win32_add_text(WPARAM code_unit);
+static uint32_t win32_encode_utf8(uint32_t character, char* bytes);
 static void win32_set_mouse_button(PlatformMouseButton button, bool down, HWND hwnd);
 static bool win32_window_size_for_client(int32_t client_width, int32_t client_height, UINT dpi,
                                          SIZE* window_size);
@@ -143,6 +174,8 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
     platform->instance_handle = GetModuleHandleW(nullptr);
     platform->quit_requested = false;
     platform->focused = false;
+    platform->text_input = false;
+    pending_high_surrogate = 0;
     platform->width = description.width;
     platform->height = description.height;
 
@@ -199,6 +232,9 @@ bool platform_init(PlatformState* platform, const PlatformDescription& descripti
                     description.width, description.height);
     }
 
+    // Text input starts off, and with it the input tool for Japanese, Chinese and Korean.
+    ImmAssociateContextEx(window, nullptr, 0);
+
     LARGE_INTEGER frequency = {};
     LARGE_INTEGER counter = {};
     QueryPerformanceFrequency(&frequency);
@@ -223,6 +259,8 @@ void platform_poll_events(PlatformState* platform)
 {
     MSG message = {};
     platform->input.mouse_wheel = 0.0f;
+    platform->input.text[0] = 0;
+    platform->input.text_length = 0;
 
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
     {
@@ -244,6 +282,20 @@ void platform_wait_for_events(PlatformState* platform)
     }
 
     platform_poll_events(platform);
+}
+
+void platform_set_text_input(PlatformState* platform, bool enabled)
+{
+    // IACE_DEFAULT gives the window its default input context back; no flags and no context
+    // takes it away.
+    HWND window = (HWND)platform->window_handle;
+    if (!ImmAssociateContextEx(window, nullptr, enabled ? IACE_DEFAULT : 0))
+    {
+        log_warning("The system's input tool could not be turned %s", enabled ? "on" : "off");
+    }
+
+    platform->text_input = enabled;
+    pending_high_surrogate = 0;
 }
 
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key)
@@ -466,6 +518,10 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LP
             win32_set_mouse_button(PlatformMouseButton::MIDDLE, false, hwnd);
             return 0;
 
+        case WM_CHAR:
+            win32_add_text(wparam);
+            return 0;
+
         // Side buttons: the message must return TRUE.
         case WM_XBUTTONDOWN:
         case WM_XBUTTONUP:
@@ -550,6 +606,89 @@ static uint8_t win32_find_key(WPARAM virtual_key, LPARAM lparam)
 
     return extended ? extended_scan_code_to_platform_key[scan_code]
                     : scan_code_to_platform_key[scan_code];
+}
+
+// Adds one UTF-16 code unit of typed text to the poll's text, as UTF-8.
+static void win32_add_text(WPARAM code_unit)
+{
+    if (!window_platform || !window_platform->text_input)
+    {
+        return;
+    }
+
+    uint32_t unit = (uint32_t)code_unit;
+    if (unit >= WIN32_HIGH_SURROGATE_FIRST && unit <= WIN32_HIGH_SURROGATE_LAST)
+    {
+        pending_high_surrogate = unit;
+        return;
+    }
+
+    uint32_t character = unit;
+    if (unit >= WIN32_LOW_SURROGATE_FIRST && unit <= WIN32_LOW_SURROGATE_LAST)
+    {
+        if (pending_high_surrogate == 0)
+        {
+            return;
+        }
+
+        uint32_t high = pending_high_surrogate - WIN32_HIGH_SURROGATE_FIRST;
+        uint32_t low = unit - WIN32_LOW_SURROGATE_FIRST;
+        character = WIN32_SUPPLEMENTARY_FIRST + (high << WIN32_SURROGATE_BITS) + low;
+    }
+    pending_high_surrogate = 0;
+
+    bool control = character < WIN32_FIRST_PRINTABLE ||
+                   (character >= WIN32_DELETE_CHARACTER && character <= WIN32_LAST_CONTROL);
+    if (control)
+    {
+        return;
+    }
+
+    PlatformInput* input = &window_platform->input;
+    char bytes[UTF8_MAX_BYTES];
+    uint32_t count = win32_encode_utf8(character, bytes);
+    if (input->text_length + count >= PLATFORM_TEXT_CAPACITY)
+    {
+        return;
+    }
+
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        input->text[input->text_length + index] = bytes[index];
+    }
+    input->text_length += count;
+    input->text[input->text_length] = 0;
+}
+
+// Writes character as 1 to 4 UTF-8 bytes and returns how many.
+static uint32_t win32_encode_utf8(uint32_t character, char* bytes)
+{
+    if (character <= UTF8_ONE_BYTE_LAST)
+    {
+        bytes[0] = (char)character;
+        return 1;
+    }
+
+    uint32_t count = 4;
+    uint32_t lead = UTF8_FOUR_BYTE_LEAD;
+    if (character <= UTF8_TWO_BYTES_LAST)
+    {
+        count = 2;
+        lead = UTF8_TWO_BYTE_LEAD;
+    }
+    else if (character <= UTF8_THREE_BYTES_LAST)
+    {
+        count = 3;
+        lead = UTF8_THREE_BYTE_LEAD;
+    }
+
+    for (uint32_t index = count - 1; index > 0; --index)
+    {
+        bytes[index] = (char)(UTF8_CONTINUATION | (character & UTF8_CONTINUATION_MASK));
+        character >>= UTF8_CONTINUATION_BITS;
+    }
+    bytes[0] = (char)(lead | character);
+    return count;
 }
 
 // The arrows and the block above them share scan codes with the numpad. MapVirtualKey gives these

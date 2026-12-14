@@ -135,8 +135,13 @@ Bugs and reliability:
 
 Missing features:
 
-6. **Text input**: `WM_CHAR` as UTF-8 text per poll. **To build**, with the system's input tool
-   (Japanese, Chinese, Korean) on only while the game asks for text, so it can't pop up in play.
+6. **Text input.** **Done:** `platform_set_text_input(platform, on)`; while on, text typed since
+   the last poll is in `input.text` (UTF-8, up to 255 bytes, cut at a whole character), with
+   surrogate pairs joined and control characters left to the keys. The system's input tool
+   (Japanese, Chinese, Korean; `imm32`) is switched off while text input is off, so it can't open
+   over the game. Tests send accents, an emoji, Chinese, a tab and a flood (189 checks). Text in
+   the input tool's own box is not shown in the game while being composed; only finished text
+   arrives.
 7. **Window modes.** **To build:** windowed, borderless fullscreen and exclusive fullscreen; the
    game picks its starting mode (windowed if it doesn't) and can switch while running, and can
    set the window size. The demo cycles them with F11. Exclusive fullscreen minimizes when focus

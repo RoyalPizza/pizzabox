@@ -53,6 +53,10 @@ enum class PlatformMouseButton
 
 constexpr uint32_t PLATFORM_MOUSE_BUTTON_COUNT = (uint32_t)PlatformMouseButton::FORWARD + 1;
 
+// Bytes of typed text one poll can hold, with the terminating zero. More typed in one frame is
+// dropped.
+constexpr uint32_t PLATFORM_TEXT_CAPACITY = 256;
+
 // Raw input state, updated by platform_poll_events. Everything is "is it down right now";
 // pressed and released are worked out by the game from the previous step's state.
 struct PlatformInput
@@ -64,6 +68,13 @@ struct PlatformInput
 
     // Wheel notches turned since the previous poll; positive is away from the user.
     float mouse_wheel;
+
+    // Text typed since the previous poll, UTF-8, zero-terminated; only while text input is on
+    // (platform_set_text_input). Accents, other alphabets and the system's input tool for
+    // Japanese, Chinese and Korean all arrive here as finished characters. Backspace, Enter and
+    // the arrows are not text: read them as keys.
+    char text[PLATFORM_TEXT_CAPACITY];
+    uint32_t text_length;
 };
 
 struct PlatformDescription
@@ -79,6 +90,7 @@ struct PlatformState
     void* window_handle;
     bool quit_requested;
     bool focused;
+    bool text_input;
     int32_t width;
     int32_t height;
     int64_t performance_frequency;
@@ -99,6 +111,11 @@ void platform_poll_events(PlatformState* platform);
 
 // Sleeps until the next window message arrives. Use while there is nothing to draw.
 void platform_wait_for_events(PlatformState* platform);
+
+// Turns text input on (a name field, a chat box) or off (play). Off by default. While off, no
+// text is collected and the system's input tool for Japanese, Chinese and Korean is switched
+// off, so it can't open over the game when keys are pressed.
+void platform_set_text_input(PlatformState* platform, bool enabled);
 
 // Returns whether key is held down.
 bool platform_is_key_down(const PlatformState& platform, PlatformKey key);

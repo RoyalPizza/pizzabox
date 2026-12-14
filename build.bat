@@ -15,7 +15,7 @@ rem Release games open no console window; the game still starts at main(). Debug
 rem console for the log. The tools always keep it.
 set GAME_LINK_FLAGS=
 if "%1"=="release" set GAME_LINK_FLAGS=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
-set LIBS=user32.lib gdi32.lib ole32.lib d3d11.lib dxgi.lib xaudio2.lib
+set LIBS=user32.lib gdi32.lib ole32.lib imm32.lib d3d11.lib dxgi.lib xaudio2.lib
 
 rem Shaders are compiled here, never by the game; a shader error stops the build. The engine's
 rem own shaders become obj\generated\renderer_shaders.hpp, every resources\shaders\*.hlsl a .cso
