@@ -711,7 +711,10 @@ static void test_arena_edges(TestRun* run)
     uint8_t* whole = (uint8_t*)arena_alloc(&arena, TEST_ARENA_SIZE, 1, "edges");
     test_check(run, whole != nullptr && arena_get_remaining(arena) == 0,
                "the whole arena can be taken in one block");
-    memset(whole, 0xab, TEST_ARENA_SIZE);
+    if (whole)
+    {
+        memset(whole, 0xab, TEST_ARENA_SIZE);
+    }
     log_info("The next error is expected: the arena is full");
     test_check(run, arena_alloc(&arena, 1, 1, "edges") == nullptr, "a full arena gives nothing");
 
@@ -1479,7 +1482,7 @@ static void test_chaos_run(TestRun* run, RendererState* renderer, const char* se
                     RendererSprite sprite = {};
                     sprite.texture = source;
                     sprite.rect = test_random_rect(&state);
-                    sprite.source = test_random(&state) % 2 ? test_random_rect(&state)
+                    sprite.source = (test_random(&state) % 2 == 0) ? test_random_rect(&state)
                                                             : RendererRect{};
                     sprite.color = test_random_color(&state);
                     sprite.flip_x = test_random(&state) % 2 == 0;
@@ -1746,7 +1749,7 @@ static RendererTextureHandle test_chaos_texture(RendererState* renderer, uint64_
     description.height = (int32_t)TEST_CHAOS_TEXTURE_SIZE;
     description.pixels = pixels;
     description.updatable = true;
-    description.filter = test_random(state) % 2 ? RendererTextureFilter::SMOOTH
+    description.filter = (test_random(state) % 2 == 0) ? RendererTextureFilter::SMOOTH
                                                 : RendererTextureFilter::PIXEL;
     return renderer_create_texture(renderer, description);
 }
@@ -1775,6 +1778,14 @@ static bool test_window_shows_red(const PlatformState& platform, RendererState* 
     info.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap)
+    {
+        DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        ShowWindow(window, SW_HIDE);
+        return false;
+    }
+
     HGDIOBJ previous = SelectObject(memory, bitmap);
     bool printed = PrintWindow(window, memory, PW_CLIENTONLY | TEST_PRINT_FULL_CONTENT) != FALSE;
 
@@ -1835,7 +1846,8 @@ static void test_renderer_leaks(TestRun* run, RendererState* renderer,
         static uint32_t big_pixels[TEST_LEAK_TEXTURE_SIZE * TEST_LEAK_TEXTURE_SIZE];
         RendererTextureDescription big = { TEST_LEAK_TEXTURE_SIZE, TEST_LEAK_TEXTURE_SIZE,
                                            big_pixels };
-        big.filter = round % 2 ? RendererTextureFilter::SMOOTH : RendererTextureFilter::PIXEL;
+        big.filter = (round % 2 == 0) ? RendererTextureFilter::PIXEL
+                                      : RendererTextureFilter::SMOOTH;
         for (uint32_t index = 0; index < TEST_LEAK_TEXTURES; ++index)
         {
             if (index % 2 == 0)
@@ -1879,7 +1891,7 @@ static void test_platform_leaks(TestRun* run)
 
         PlatformState platform = {};
         PlatformDescription description = { "leak test", WINDOW_SIZE, WINDOW_SIZE };
-        description.window_mode = round % 2 ? PlatformWindowMode::BORDERLESS_FULLSCREEN
+        description.window_mode = (round % 2 == 1) ? PlatformWindowMode::BORDERLESS_FULLSCREEN
                                             : PlatformWindowMode::WINDOWED;
         all_started = all_started && platform_init(&platform, description);
         platform_set_text_input(&platform, true);
@@ -2782,7 +2794,7 @@ static void test_action_chaos(TestRun* run)
                 input_bind_gamepad_axis(&input, action,
                                         (PlatformGamepadAxis)(test_random(&state) %
                                                               PLATFORM_GAMEPAD_AXIS_COUNT),
-                                        test_random(&state) % 2 ? 1.0f : -1.0f);
+                                        (test_random(&state) % 2 == 0) ? 1.0f : -1.0f);
                 break;
         }
     }
