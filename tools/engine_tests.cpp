@@ -149,6 +149,14 @@ constexpr uint32_t TEST_LEAK_MAX_GUI_OBJECTS = 8;
 // it: the platform check allows exactly that much.
 constexpr uint32_t TEST_SDL_HANDLES_PER_RESTART = 1;
 
+// Message storm: random input messages with random parameters (only messages whose parameters
+// are plain numbers: real Windows never posts the pointer-carrying ones). Action chaos: random
+// bindings over random device states.
+constexpr uint32_t TEST_STORM_ROUNDS = 200;
+constexpr uint32_t TEST_STORM_MESSAGES = 150;
+constexpr uint32_t TEST_ACTION_CHAOS_FRAMES = 3000;
+constexpr uint32_t TEST_ACTION_CHAOS_ACTIONS = 12;
+
 struct TestResources
 {
     uint64_t private_bytes;
@@ -365,6 +373,8 @@ static void test_renderer_misuse(TestRun* run, RendererState* renderer,
                                  const PlatformState& platform);
 static bool test_red_rect_shows(RendererState* renderer);
 static void test_platform_misuse(TestRun* run, PlatformState* platform);
+static void test_message_storm(TestRun* run, PlatformState* platform);
+static void test_action_chaos(TestRun* run);
 static void test_minimized_window(TestRun* run, PlatformState* platform);
 static void test_platform_init_titles(TestRun* run);
 static bool test_window_shows_red(const PlatformState& platform, RendererState* renderer);
@@ -522,6 +532,8 @@ int main()
     test_window_modes(&run, &platform, &renderer);
     test_minimized_window(&run, &platform);
     test_platform_misuse(&run, &platform);
+    test_message_storm(&run, &platform);
+    test_action_chaos(&run);
     test_gamepads(&run, &platform);
     test_actions(&run);
 
@@ -2542,6 +2554,171 @@ static void test_platform_init_titles(TestRun* run)
     started = platform_init(&platform, description);
     test_check(run, started, "init works again after a failed init, with no title");
     platform_shutdown(&platform);
+}
+
+// Random input messages with random parameters, mixed with random mode, cursor and text input
+// changes. Afterwards the input state must still make sense, and losing focus must let go of
+// everything.
+static void test_message_storm(TestRun* run, PlatformState* platform)
+{
+    const UINT messages[] = { WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_CHAR,
+                              WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+                              WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_XBUTTONDOWN,
+                              WM_XBUTTONUP, WM_MOUSEWHEEL, WM_MOUSELEAVE, WM_SETFOCUS,
+                              WM_KILLFOCUS, WM_ACTIVATEAPP, WM_DISPLAYCHANGE };
+    const uint32_t message_count = sizeof(messages) / sizeof(messages[0]);
+    HWND window = (HWND)platform->window_handle;
+    uint64_t state = TEST_RANDOM_SEED;
+    bool sane = true;
+    uint32_t problems = log_get_problem_count();
+
+    for (uint32_t round = 0; round < TEST_STORM_ROUNDS; ++round)
+    {
+        for (uint32_t index = 0; index < TEST_STORM_MESSAGES; ++index)
+        {
+            UINT message = messages[test_random(&state) % message_count];
+            WPARAM wparam = (WPARAM)(test_random(&state) & 0xffffffff);
+            LPARAM lparam = (LPARAM)(test_random(&state) & 0xffffffff);
+            if (message == WM_KEYDOWN || message == WM_KEYUP || message == WM_SYSKEYDOWN ||
+                message == WM_SYSKEYUP)
+            {
+                wparam &= 0xff;
+            }
+            PostMessageW(window, message, wparam, lparam);
+        }
+
+        switch (test_random(&state) % 8)
+        {
+            case 0:
+                platform_set_text_input(platform, test_random(&state) % 2 == 0);
+                break;
+
+            case 1:
+                platform_set_cursor_visible(platform, test_random(&state) % 2 == 0);
+                break;
+
+            case 2:
+                platform_set_cursor_confined(platform, test_random(&state) % 2 == 0);
+                break;
+
+            case 3:
+                platform_set_window_mode(platform, (PlatformWindowMode)(test_random(&state) % 2));
+                break;
+
+            default:
+                break;
+        }
+
+        platform_poll_events(platform);
+        const PlatformInput& input = platform->input;
+        sane = sane && input.text_length < PLATFORM_TEXT_CAPACITY &&
+               input.text[input.text_length] == 0 && strlen(input.text) == input.text_length;
+        for (bool down : input.key_down)
+        {
+            sane = sane && ((uint8_t)down == 0 || (uint8_t)down == 1);
+        }
+    }
+
+    platform_set_cursor_confined(platform, false);
+    platform_set_cursor_visible(platform, true);
+    platform_set_text_input(platform, false);
+    platform_set_window_mode(platform, PlatformWindowMode::WINDOWED);
+    SendMessageW(window, WM_KILLFOCUS, 0, 0);
+    bool all_up = true;
+    for (bool down : platform->input.key_down)
+    {
+        all_up = all_up && !down;
+    }
+    for (bool down : platform->input.mouse_button_down)
+    {
+        all_up = all_up && !down;
+    }
+    ReleaseCapture();
+    platform_poll_events(platform);
+    ShowWindow(window, SW_HIDE);
+    platform_set_window_size(platform, WINDOW_SIZE, WINDOW_SIZE);
+
+    test_check(run, sane, "30000 random input messages leave the input state sensible");
+    test_check(run, all_up, "after the storm, losing focus lets go of every key and button");
+    test_check(run, log_get_problem_count() == problems, "the storm logged no problem");
+}
+
+// Random bindings over random device states, many frames: every action's value stays in 0..1,
+// it is down exactly when its value reaches the threshold, and pressed and released follow
+// from the last frame.
+static void test_action_chaos(TestRun* run)
+{
+    uint64_t state = TEST_RANDOM_SEED;
+    InputState input = {};
+    for (uint32_t index = 0; index < INPUT_MAX_BINDINGS; ++index)
+    {
+        uint32_t action = (uint32_t)(test_random(&state) % TEST_ACTION_CHAOS_ACTIONS);
+        switch (test_random(&state) % 4)
+        {
+            case 0:
+                input_bind_key(&input, action,
+                               (PlatformKey)(test_random(&state) % PLATFORM_KEY_COUNT));
+                break;
+
+            case 1:
+                input_bind_mouse_button(&input, action,
+                                        (PlatformMouseButton)(test_random(&state) %
+                                                              PLATFORM_MOUSE_BUTTON_COUNT));
+                break;
+
+            case 2:
+                input_bind_gamepad_button(&input, action,
+                                          (PlatformGamepadButton)(test_random(&state) %
+                                                                  PLATFORM_GAMEPAD_BUTTON_COUNT));
+                break;
+
+            default:
+                input_bind_gamepad_axis(&input, action,
+                                        (PlatformGamepadAxis)(test_random(&state) %
+                                                              PLATFORM_GAMEPAD_AXIS_COUNT),
+                                        test_random(&state) % 2 ? 1.0f : -1.0f);
+                break;
+        }
+    }
+
+    PlatformState platform = {};
+    bool consistent = input.binding_count == INPUT_MAX_BINDINGS;
+    bool was_down[TEST_ACTION_CHAOS_ACTIONS] = {};
+    for (uint32_t frame = 0; frame < TEST_ACTION_CHAOS_FRAMES; ++frame)
+    {
+        // Each frame flips a few keys, buttons and gamepad values.
+        for (uint32_t change = 0; change < 4; ++change)
+        {
+            uint32_t key = (uint32_t)(test_random(&state) % PLATFORM_KEY_COUNT);
+            platform.input.key_down[key] = !platform.input.key_down[key];
+            uint32_t button = (uint32_t)(test_random(&state) % PLATFORM_MOUSE_BUTTON_COUNT);
+            platform.input.mouse_button_down[button] = test_random(&state) % 2 == 0;
+            PlatformGamepad* pad = &platform.input.gamepads[test_random(&state) %
+                                                            PLATFORM_GAMEPAD_COUNT];
+            pad->connected = true;
+            pad->button_down[test_random(&state) % PLATFORM_GAMEPAD_BUTTON_COUNT] =
+                test_random(&state) % 2 == 0;
+            pad->axis[test_random(&state) % PLATFORM_GAMEPAD_AXIS_COUNT] =
+                test_random_float(&state, -1.0f, 1.0f);
+        }
+        platform.input.mouse_x = (int32_t)(test_random(&state) % 4);
+
+        input_update(&input, platform);
+        for (uint32_t action = 0; action < TEST_ACTION_CHAOS_ACTIONS; ++action)
+        {
+            float value = input_get_value(input, action);
+            bool down = input_is_down(input, action);
+            consistent = consistent && value >= 0.0f && value <= 1.0f &&
+                         down == (value >= INPUT_PRESS_THRESHOLD) &&
+                         input_is_pressed(input, action) == (down && !was_down[action]) &&
+                         input_is_released(input, action) == (!down && was_down[action]);
+            was_down[action] = down;
+        }
+    }
+
+    test_check(run, consistent,
+               "3000 frames of random input keep every action's value, down, pressed and "
+               "released consistent");
 }
 
 // Sends a key message as Windows would for that key.
