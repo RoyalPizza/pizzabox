@@ -445,7 +445,7 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 
 ## Open Decisions (for the user)
 
-- **Which design doc wins**: the Claude Doc outline or `docs/pizzabox_design_architecture.md` (see `CLAUDE.md`). Blocks entities, physics, tilemap format and logging. Gamepads and actions are settled (Goal 23: SDL3 for gamepads, actions in the engine, two updates); if the Claude Doc is kept, its "native only, no SDL" rule and XInput plan need updating to match.
+- **Generic 2D or top-down monster tamer**: the repo's `docs/` folder is the only design source (the Claude Doc outline is dropped). Still open: what kind of engine this is. The user is leaning generic 2D. Blocks entities, physics and tilemap format.
 - **Platform, to reconsider later (Goal 23)**: which window modes to offer and the default (7);
   SDL for gamepads against our own lean code or SDL for the whole platform layer (8); raw mouse
   (12); a frame cap (13); a font with lowercase and non-ASCII letters (16).
@@ -455,7 +455,6 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 - **Vulkan backend**: on hold until there is a Linux machine. The shader tool would also emit SPIR-V.
 - **File logging**: both design docs want a log file, but the C++ standard forbids keeping a `FILE*` open in a global. Decide how (or whether) to log to a file. More pressing now: Release builds have no console (Goal 23, item 5), so their logs go nowhere.
 - **Keep or revert** meshes, updatable textures, gamma correction and compressed textures: they were built though only shader textures, anti-aliasing and debug shapes were asked for. All opt-in or separate calls.
-- **Claude Doc decision log** still says "OpenGL on Linux"; update it to "Vulkan on Linux, on hold" if that doc is kept.
 
 ## Future Goals
 - Tilemap + collision
@@ -466,4 +465,4 @@ Average frame time, RTX 4060 laptop, 2026-12-14. Godot's best of its 3 variants 
 - Editor tools with ImGui
 - `build.sh` for Linux (maybe a "nob"-style C++ build instead)
 
-**Next Action**: Pick which design doc is authoritative (see `CLAUDE.md`). `docs/pizzabox_design_architecture.md` still describes the old `Struct_Action(Struct* s)` naming.
+**Next Action**: Design the entity system. `docs/pizzabox_design_architecture.md` still describes the old `Struct_Action(Struct* s)` naming.

@@ -8,12 +8,11 @@ A small 2D game engine in C-style C++.
 
 ## Design docs
 
-Which design this engine follows is **not decided yet**. There are two candidates:
+The repo's own `docs/` folder is the only source of truth. Never use external design docs
+(including the old Claude Doc "Game Engine Design Outline").
 
-- [Game Engine Design Outline](https://claude.ai/artifact/XZZ925AujJjrUWgxDKfmQF), a Claude Doc. Read it with the Claude Docs tools, never by web-fetching the link.
-- `docs/pizzabox_design_architecture.md`, in this repo.
-
-Until the user picks one, don't treat either as authoritative. When they disagree on something you're about to build, ask which to follow.
+Still open: whether the engine is generic 2D or built for a top-down monster tamer (the user is
+leaning generic 2D). Ask before building anything that depends on it.
 
 ## Dev standards
 
